@@ -1,0 +1,16 @@
+.env
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+node_modules/
+coverage/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+doc
+docs

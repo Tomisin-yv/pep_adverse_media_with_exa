@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+  color: #11212d;
+  background: #f5f7f8;
+}
+
+body {
+  margin: 0;
+}
+
+.field {
+  width: 100%;
+  border-radius: 0.5rem;
+  border: 1px solid #ccd0cf;
+  background: #ffffff;
+  padding: 0.75rem 0.875rem;
+  font: inherit;
+  color: #11212d;
+}
+
+.field:focus {
+  outline: 2px solid rgba(209, 122, 34, 0.25);
+  outline-offset: 1px;
+}
