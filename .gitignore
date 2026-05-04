@@ -12,6 +12,5 @@ coverage/
 *.pyo
 *.pyd
 .DS_Store
-doc/exa_vs_tavily_for_screening.md
-.doc/services_overview.md
-.docs
+doc/
+docs/

@@ -115,6 +115,7 @@ PEP_RISK_TAXONOMY = {
         "state minister",
         "party secretary general",
         "director general",
+        "director-general",
         "managing director",
         "executive director",
         "chief executive officer",
@@ -126,6 +127,7 @@ PEP_RISK_TAXONOMY = {
         "national secretary",
         "deputy national chairman",
         "local government service commission",
+        "first lady",
     ),
     "Medium Risk (Level 3)": (
         "mayor",
@@ -303,6 +305,13 @@ SPECULATIVE_POSITION_PATTERNS = (
     "should be",
     "may be",
     "could be",
+    "could become",
+    "if elected",
+    "president-elect",
+    "president elect",
+    "presidential candidate",
+    "presidential aspirant",
+    "running mate",
 )
  
 # Title-case prefix tokens that are commonly prepended to office-holder names
@@ -419,6 +428,7 @@ def normalize_pep_profile(
     classifier_pep_level = normalized.get("pep_level", "") if already_classified else None
     classifier_pep_association = normalized.get("pep_association", False) if already_classified else None
     classifier_basis = normalized.get("basis_for_pep_association", "") if already_classified else None
+    classifier_category = normalized.get("_classifier_category", "") if already_classified else ""
     classifier_current_positions = list(normalized.get("current_positions") or []) if already_classified else None
     classifier_previous_positions = list(normalized.get("previous_positions") or []) if already_classified else None
     classifier_organisation = normalized.get("organisation_or_party", "") if already_classified else None
@@ -448,11 +458,13 @@ def normalize_pep_profile(
     normalized["country"] = _resolve_country(
         normalized.get("country") or country,
         inferred_country,
+        preserve_explicit=bool(country),
     )
     normalized["titles"] = _normalize_positions(normalized.get("titles", []) or [])
-    normalized["links"] = _normalize_links(normalized.get("links", []), ranked_results)
+    normalized["links"] = _normalize_links(subject_name, normalized.get("links", []), ranked_results)
     normalized["aliases"] = _unique_strings(normalized.get("aliases", []))
-    normalized["other_names"] = _unique_strings(normalized.get("other_names", []))
+    normalized["middle_name"] = _validate_middle_name(subject_name, normalized.get("middle_name", ""))
+    normalized["other_names"] = _filter_other_names(subject_name, normalized.get("other_names", []))
  
     # Merge LLM-supplied relatives with any relatives found deterministically in evidence.
     normalized["relatives"] = _validate_relationship_entities(
@@ -474,6 +486,10 @@ def normalize_pep_profile(
             [*(normalized.get("education", []) or []), *evidence_pack["education"]]
         )
     )
+    normalized["education"] = [
+        entry for entry in normalized["education"]
+        if _education_entry_supported_by_results(subject_name, entry, ranked_results)
+    ]
     normalized["image"] = _clean_dict_list(normalized.get("image", []))
  
     # Ensure additional_information has the expected shape before merging.
@@ -486,7 +502,7 @@ def normalize_pep_profile(
     }
     normalized["additional_information"] = _merge_additional_information(
         normalized["additional_information"],
-        _extract_additional_information(ranked_results),
+        _extract_additional_information(subject_name, ranked_results),
     )
  
     normalized["gender"] = _merge_confidence_object(
@@ -498,11 +514,16 @@ def normalize_pep_profile(
     normalized["alive_or_deceased"] = _normalize_alive_status(
         normalized.get("alive_or_deceased")
     )
+    normalized["alive_or_deceased"] = _merge_alive_status(
+        normalized["alive_or_deceased"],
+        _extract_alive_status_from_results(subject_name, ranked_results),
+    )
     normalized["information_recency"] = normalized.get(
         "information_recency"
     ) or _latest_date_from_results(ranked_results)
-    normalized["date_of_birth"] = _clean_placeholder_text(
-        normalized.get("date_of_birth"), bio_facts.get("date_of_birth", "")
+    normalized["date_of_birth"] = (
+        _normalize_date_text(_clean_placeholder_text(normalized.get("date_of_birth"), ""))
+        or bio_facts.get("date_of_birth", "")
     )
     normalized["age"] = _backfill_age_from_birth_year(
         normalized["age"], normalized["date_of_birth"], normalized["information_recency"]
@@ -561,6 +582,12 @@ def normalize_pep_profile(
                     normalized.get("reason", []),
                     ranked_results,
                 )
+            elif classifier_current_positions and classifier_category == "direct":
+                normalized["current_positions"] = _normalize_positions(
+                    classifier_current_positions,
+                    normalized.get("reason", []),
+                    ranked_results,
+                ) or _normalize_positions(classifier_current_positions)
  
         # Backfill: fill association basis if classifier left it empty but we can infer it
         # from PEP-linked relatives or associates found during field cleanup.
@@ -664,7 +691,21 @@ def normalize_pep_profile(
  
         # Final authoritative override: if current_positions are now populated,
         # the subject is a direct PEP regardless of prior classifier state.
-        if normalized["current_positions"]:
+        family_office_leak = (
+            classifier_category in {"family_rca", "associate_rca"}
+            and not (classifier_current_positions or [])
+            and normalized["current_positions"]
+            and all(
+                any(marker in str(position or "").lower() for marker in ("president", "vice president", "governor", "prime minister"))
+                for position in normalized["current_positions"]
+            )
+        )
+        if family_office_leak:
+            normalized["current_positions"] = []
+            normalized["previous_positions"] = []
+            normalized["titles"] = []
+            normalized["organisation_or_party"] = ""
+        if normalized["current_positions"] and not family_office_leak:
             normalized["is_pep"] = True
             normalized["pep_association"] = False
             normalized["basis_for_pep_association"] = ""
@@ -679,7 +720,40 @@ def normalize_pep_profile(
                 ranked_results,
                 normalized["country"],
             )
-        elif normalized["pep_association"] and not (explicit_basis or _infer_association_basis(pep_linked_relatives, pep_linked_associates)):
+            normalized["titles"] = _filter_supported_titles(
+                normalized.get("titles", []),
+                normalized["current_positions"],
+                normalized["previous_positions"],
+            )
+            relation_hint = (
+                explicit_basis
+                or _infer_association_basis(pep_linked_relatives, pep_linked_associates)
+                or _relationship_basis_from_reason_text(normalized.get("reason", []))
+            )
+            if relation_hint and not _positions_supported_in_ranked_evidence(
+                subject_name,
+                normalized["current_positions"],
+                ranked_results,
+            ):
+                normalized["is_pep"] = False
+                normalized["pep_association"] = True
+                normalized["basis_for_pep_association"] = relation_hint
+                normalized["pep_level"] = "High Risk (Level 2)" if any(
+                    term in relation_hint.lower() for term in KINSHIP_TERMS
+                ) else "Medium Risk (Level 3)"
+                normalized["current_positions"] = []
+                normalized["previous_positions"] = []
+                normalized["organisation_or_party"] = ""
+                normalized["titles"] = []
+                normalized["reason"] = [f"{subject_name} is the {relation_hint}."]
+        elif normalized["pep_association"] and not (
+            explicit_basis
+            or _infer_association_basis(pep_linked_relatives, pep_linked_associates)
+            or (
+                classifier_category in {"family_rca", "associate_rca"}
+                and (normalized.get("basis_for_pep_association") or classifier_basis)
+            )
+        ):
             # Clear a stale association flag if no supporting basis can be found.
             normalized["pep_association"] = False
             normalized["basis_for_pep_association"] = ""
@@ -721,6 +795,11 @@ def normalize_pep_profile(
                 *normalized["previous_positions"],
                 *(normalized.get("titles") or []),
             ])
+            normalized["titles"] = _filter_supported_titles(
+                normalized.get("titles", []),
+                normalized["current_positions"],
+                normalized["previous_positions"],
+            )
  
         # Guard: is_pep=True with no positions at all is an invalid state — demote.
         if normalized["is_pep"] and not normalized["current_positions"] and not normalized["previous_positions"]:
@@ -728,7 +807,103 @@ def normalize_pep_profile(
             normalized["pep_level"] = "Not Applicable"
             normalized["organisation_or_party"] = ""
             normalized["reason"] = ["No clear evidence of a PEP match found in the search results"]
- 
+
+        if classifier_category in {"family_rca", "associate_rca"}:
+            normalized["is_pep"] = False
+            normalized["current_positions"] = []
+            normalized["previous_positions"] = []
+            normalized["organisation_or_party"] = ""
+            normalized["titles"] = []
+            if normalized.get("basis_for_pep_association") or classifier_basis:
+                normalized["pep_association"] = True
+                normalized["basis_for_pep_association"] = normalized.get("basis_for_pep_association") or classifier_basis
+                normalized["pep_level"] = "High Risk (Level 2)" if classifier_category == "family_rca" else "Medium Risk (Level 3)"
+                normalized["reason"] = [f"{subject_name} is the {normalized['basis_for_pep_association']}."]
+
+        # Final Path-A identity guard: a classifier's own reason text should not be
+        # enough to keep a direct PEP match alive when ranked evidence does not
+        # actually identify the queried subject as the office-holder.
+        if normalized["is_pep"] and not (
+            _has_direct_identity_support(
+                subject_name,
+                ranked_results,
+                normalized.get("reason", []),
+                normalized.get("current_positions", []),
+            )
+            or _has_supported_police_alias_identity(
+                subject_name,
+                ranked_results,
+                normalized.get("current_positions", []),
+            )
+        ):
+            relation_hint = (
+                normalized.get("basis_for_pep_association")
+                or classifier_basis
+                or explicit_basis
+                or _infer_association_basis(pep_linked_relatives, pep_linked_associates)
+                or _relationship_basis_from_reason_text(normalized.get("reason", []))
+            )
+            if relation_hint:
+                normalized["is_pep"] = False
+                normalized["pep_association"] = True
+                normalized["basis_for_pep_association"] = relation_hint
+                normalized["pep_level"] = "High Risk (Level 2)" if any(
+                    term in relation_hint.lower() for term in KINSHIP_TERMS
+                ) else "Medium Risk (Level 3)"
+                normalized["current_positions"] = []
+                normalized["previous_positions"] = []
+                normalized["organisation_or_party"] = ""
+                normalized["titles"] = []
+                normalized["reason"] = [f"{subject_name} is the {relation_hint}."]
+            else:
+                normalized["is_pep"] = False
+                normalized["pep_level"] = "Not Applicable"
+                normalized["current_positions"] = []
+                normalized["previous_positions"] = []
+                normalized["organisation_or_party"] = ""
+                normalized["titles"] = []
+                normalized["reason"] = ["No clear evidence of a PEP match found in the search results"]
+
+        if (
+            normalized["is_pep"]
+            and ranked_results
+            and normalized.get("current_positions")
+            and not _positions_supported_in_ranked_evidence(
+                subject_name,
+                normalized["current_positions"],
+                ranked_results,
+            )
+            and not _has_supported_police_alias_identity(
+                subject_name,
+                ranked_results,
+                normalized["current_positions"],
+            )
+        ):
+            relation_hint = (
+                normalized.get("basis_for_pep_association")
+                or classifier_basis
+                or explicit_basis
+                or _infer_association_basis(pep_linked_relatives, pep_linked_associates)
+                or _relationship_basis_from_reason_text(normalized.get("reason", []))
+            )
+            normalized["is_pep"] = False
+            normalized["current_positions"] = []
+            normalized["previous_positions"] = []
+            normalized["organisation_or_party"] = ""
+            normalized["titles"] = []
+            if relation_hint:
+                normalized["pep_association"] = True
+                normalized["basis_for_pep_association"] = relation_hint
+                normalized["pep_level"] = "High Risk (Level 2)" if any(
+                    term in relation_hint.lower() for term in KINSHIP_TERMS
+                ) else "Medium Risk (Level 3)"
+                normalized["reason"] = [f"{subject_name} is the {relation_hint}."]
+            else:
+                normalized["pep_association"] = False
+                normalized["basis_for_pep_association"] = ""
+                normalized["pep_level"] = "Not Applicable"
+                normalized["reason"] = ["No clear evidence of a PEP match found in the search results"]
+
         # Deceased swap: move current positions to previous if the subject has died,
         # since a deceased person can no longer hold a current office.
         if (
@@ -742,8 +917,12 @@ def normalize_pep_profile(
         normalized["reason"] = _finalize_pep_reasons(
             normalized.get("reason", []),
             normalized["current_positions"],
+            normalized["previous_positions"],
             normalized["pep_association"],
         )
+        if normalized["pep_association"] and not normalized["is_pep"] and not normalized["current_positions"]:
+            normalized["organisation_or_party"] = ""
+        normalized.pop("_classifier_category", None)
         return normalized
  
     # =========================================================================
@@ -769,6 +948,11 @@ def normalize_pep_profile(
         normalized["current_positions"],
         ranked_results,
         normalized["country"],
+    )
+    normalized["titles"] = _filter_supported_titles(
+        normalized.get("titles", []),
+        normalized["current_positions"],
+        normalized["previous_positions"],
     )
     normalized["reason"] = _normalize_reasons(
         _unique_strings(normalized.get("reason", [])), normalized.get("current_positions", [])
@@ -820,8 +1004,21 @@ def normalize_pep_profile(
     if normalized["is_pep"] and not _has_direct_identity_support(
         subject_name, ranked_results, normalized["reason"], normalized["current_positions"]
     ):
-        normalized["is_pep"] = False
-        normalized["pep_level"] = "Not Applicable"
+        fallback_reason_current = _normalize_positions(
+            reason_positions["current"],
+            normalized.get("reason", []),
+            ranked_results,
+        )
+        if not (
+            fallback_reason_current
+            and _positions_supported_in_ranked_evidence(
+                subject_name,
+                fallback_reason_current,
+                ranked_results,
+            )
+        ):
+            normalized["is_pep"] = False
+            normalized["pep_level"] = "Not Applicable"
  
     # Downgrade: if is_pep was inferred purely from position keywords but the only
     # evidence linking the subject is through a relative, treat it as association.
@@ -849,13 +1046,42 @@ def normalize_pep_profile(
         normalized["pep_association"] = True
         normalized["basis_for_pep_association"] = explicit_basis or relation_basis
         normalized["pep_level"] = "Medium Risk (Level 3)"
+        if (
+            not normalized.get("reason")
+            or any(
+                marker in str(reason or "").lower()
+                for reason in (normalized.get("reason", []) or [])
+                for marker in ("no clear evidence of a pep match", "no pep nexus identified", "insufficient information")
+            )
+        ):
+            normalized["reason"] = [f"{subject_name} is the {normalized['basis_for_pep_association']}."]
     else:
         normalized["pep_association"] = False
         normalized["basis_for_pep_association"] = ""
- 
+
+    if normalized["is_pep"] and normalized["current_positions"]:
+        relation_hint = explicit_basis or relation_basis or _relationship_basis_from_reason_text(normalized.get("reason", []))
+        if relation_hint and not _positions_supported_in_ranked_evidence(
+            subject_name,
+            normalized["current_positions"],
+            ranked_results,
+        ):
+            normalized["is_pep"] = False
+            normalized["pep_association"] = True
+            normalized["basis_for_pep_association"] = relation_hint
+            normalized["pep_level"] = "High Risk (Level 2)" if any(
+                term in relation_hint.lower() for term in KINSHIP_TERMS
+            ) else "Medium Risk (Level 3)"
+            normalized["current_positions"] = []
+            normalized["previous_positions"] = []
+            normalized["organisation_or_party"] = ""
+            normalized["titles"] = []
+            normalized["reason"] = [f"{subject_name} is the {relation_hint}."]
+
     normalized["reason"] = _finalize_pep_reasons(
         normalized.get("reason", []),
         normalized["current_positions"],
+        normalized["previous_positions"],
         normalized["pep_association"],
     )
  
@@ -867,7 +1093,11 @@ def normalize_pep_profile(
     ):
         normalized["previous_positions"] = normalized["current_positions"]
         normalized["current_positions"] = []
- 
+
+    if normalized["pep_association"] and not normalized["is_pep"] and not normalized["current_positions"]:
+        normalized["organisation_or_party"] = ""
+
+    normalized.pop("_classifier_category", None)
     return normalized
  
  
@@ -967,6 +1197,24 @@ def _pep_result_score(query: str, item: Any, country: str) -> float:
     score += 12 if _trusted_source(getattr(item, "url", "")) else 0
     score += _freshness_bonus(getattr(item, "published_date", ""))
     score += 8 if _has_current_office_cue(raw_text) else 0           # Language suggesting current office
+    if any(
+        phrase in haystack for phrase in (
+            "mourn",
+            "condole",
+            "condolence",
+            "passing of",
+            "passed away",
+            "death notice",
+            "dies",
+            "died",
+            "burial",
+            "funeral",
+            "obituary",
+            "loses son",
+            "loses daughter",
+        )
+    ):
+        score -= 14
     score -= _archive_noise_penalty(item)
     score -= 8 if "linkedin.com" in (getattr(item, "url", "") or "").lower() else 0
  
@@ -1041,7 +1289,37 @@ def _is_truly_adverse(query: str, item: dict[str, Any] | Any) -> bool:
     # Gate 2 — risk keyword present
     if not any(keyword in haystack for keyword in NEGATIVE_KEYWORDS):
         return False
- 
+
+    # Soft-profile suppression: generic biography/profile pieces sometimes
+    # mention "allegations" in passing ("which he denies") without being a
+    # concrete adverse report. Keep stronger criminal / enforcement stories.
+    headline = (
+        str(item.get("headline", "") or item.get("title", "")) if isinstance(item, dict)
+        else str(getattr(item, "title", "") or "")
+    )
+    lowered_headline = headline.lower()
+    if (
+        ("allegation" in haystack or "allegations" in haystack)
+        and "denies" in haystack
+        and not any(keyword in lowered_headline for keyword in (
+            "fraud", "corruption", "money laundering", "drug", "heroin", "killing",
+            "probe", "investigation", "court", "dismiss", "sanction",
+        ))
+    ):
+        return False
+
+    # Governance-action suppression: when the subject is ordering or directing
+    # an investigation into wrongdoing by others, that should not become an
+    # adverse hit on the subject.
+    if _subject_is_actor_not_target_in_adverse_context(query, headline, haystack):
+        return False
+    if _query_appears_only_as_relative_reference(query, headline, haystack):
+        return False
+    if _subject_is_discussing_not_implicated_in_crime(query, headline, haystack):
+        return False
+    if _subject_is_victim_of_false_claim_or_rumour(query, headline, haystack):
+        return False
+
     # Gate 3 — suppress neutral context patterns
     return not any(re.search(pattern, haystack) for pattern in NEUTRAL_CONTEXT_PATTERNS)
  
@@ -1086,8 +1364,201 @@ def _result_to_media_item(item: dict[str, Any], country: str, query: str = "") -
         "organizations": [],
         "country": _normalize_country(country),
     }
- 
- 
+
+
+def _subject_is_actor_not_target_in_adverse_context(query: str, headline: str, text: str) -> bool:
+    """Return ``True`` when the subject is acting against wrongdoing rather than being implicated.
+
+    This catches common false positives where a public official is mentioned
+    because they ordered a probe, launched an investigation, or led a crackdown.
+    """
+    lowered = _combine_text(headline, text)
+    if not lowered:
+        return False
+
+    query_tokens = [part for part in re.findall(r"[A-Za-z][A-Za-z'-]+", str(query or "")) if len(part) > 1]
+    subject_mentioned = _ordered_name_or_variant_match(query, f"{headline}. {text}")
+    if not subject_mentioned and len(query_tokens) >= 2:
+        surname = query_tokens[-1].lower()
+        if surname in lowered and any(title in lowered for title in ("president", "governor", "minister", "director-general", "prime minister")):
+            subject_mentioned = True
+    if not subject_mentioned:
+        return False
+
+    split_clauses = re.split(r"[;|]", headline or "")
+    commentary_verbs = ("lament", "laments", "lamented", "respond", "responds", "responded", "react", "reacts", "reacted", "comment", "comments", "commented", "warn", "warns", "warned")
+    if len(split_clauses) > 1:
+        for clause in split_clauses[1:]:
+            lowered_clause = clause.lower()
+            if _ordered_name_or_variant_match(query, clause) and any(verb in lowered_clause for verb in commentary_verbs):
+                if not any(marker in lowered_clause for marker in ("accused", "implicated", "charged", "arrested", "convicted", "dismissed", "sanctioned")):
+                    return True
+
+    actor_patterns = (
+        r"(?:order(?:s|ed)?|direct(?:s|ed)?|launch(?:es|ed)?|call(?:s|ed)? for|demand(?:s|ed)?|seek(?:s|ing)?|raise(?:s|d)? alarm over|warn(?:s|ed)? about|issue(?:s|d)? guidance|announce(?:s|d)? sanctions|order(?:s|ed)? manhunt|lament(?:s|ed)?|react(?:s|ed)? to|respond(?:s|ed)? to|comment(?:s|ed)? on)",
+        r"(?:probe|investigation|inquiry|fraud|scam|scheme|manhunt|sanctions?)",
+    )
+    target_crime_markers = (
+        "alleged",
+        "claims",
+        "drug trafficking",
+        "money laundering",
+        "corruption",
+        "fraud",
+        "narcotics",
+        "probe",
+        "investigation",
+        "fraudulent investment scheme",
+        "fake video",
+        "manhunt",
+        "sanctions",
+        "fentanyl",
+        "cartel",
+    )
+    direct_implication_markers = (
+        "accused",
+        "implicated",
+        "linked to",
+        "charged",
+        "arrested",
+        "dismissed",
+        "sanctioned",
+        "convicted",
+        "under investigation",
+        "prosecuted",
+        "laundered",
+    )
+    positive_enforcement_markers = (
+        "crackdown on corruption",
+        "crackdown against corruption",
+        "fight against corruption",
+        "faced down corruption",
+        "anti-corruption",
+        "combat corruption",
+        "reforms",
+        "reform agenda",
+    )
+
+    actor_regex = rf"\b{actor_patterns[0]}\b[^.]*\b{actor_patterns[1]}\b"
+    if re.search(actor_regex, lowered, flags=re.IGNORECASE):
+        if any(marker in lowered for marker in target_crime_markers) and not any(marker in lowered for marker in direct_implication_markers):
+            return True
+    if any(marker in lowered for marker in ("issues guidance", "laments", "reacts to", "commented on", "comments on")):
+        if not any(marker in lowered for marker in direct_implication_markers):
+            return True
+    if re.search(r"\b(?:crackdown|fight|reform)\b", lowered, flags=re.IGNORECASE):
+        if any(marker in lowered for marker in positive_enforcement_markers) and not any(marker in lowered for marker in direct_implication_markers):
+            return True
+    if any(marker in lowered for marker in positive_enforcement_markers):
+        if not any(marker in lowered for marker in direct_implication_markers):
+            return True
+
+    return False
+
+
+def _subject_is_victim_of_false_claim_or_rumour(query: str, headline: str, text: str) -> bool:
+    """Return ``True`` when the story is about a false claim or rumour about the subject."""
+    combined = f"{headline}. {text}"
+    lowered = combined.lower()
+    if not _ordered_name_or_variant_match(query, combined):
+        return False
+    rumor_markers = (
+        "false claim",
+        "false claims",
+        "false report",
+        "false reports",
+        "false obituary",
+        "fake obituary",
+        "fake video",
+        "falsely claiming",
+        "rumour",
+        "rumor",
+        "hoax",
+        "misinformation",
+    )
+    return any(marker in lowered for marker in rumor_markers)
+
+
+def _query_appears_only_as_relative_reference(query: str, headline: str, text: str) -> bool:
+    """Return ``True`` when the query is mentioned only to identify another adverse actor."""
+    combined = f"{headline}. {text}"
+    lowered = combined.lower()
+    if not _ordered_name_or_variant_match(query, combined):
+        return False
+    query_pattern = re.escape(str(query or ""))
+    relation_patterns = (
+        rf"\b(?:brother|sister|son|daughter|wife|husband|spouse|father|mother)\s+of\s+{query_pattern}\b",
+        rf"\b{query_pattern}\b[^.]*\b(?:brother|sister|son|daughter|wife|husband|spouse|father|mother)\b",
+        rf"\b(?:aide|associate|ally|campaign chief|chief of staff)\s+of\s+{query_pattern}\b",
+        rf"\b{query_pattern}\b[^.]*\b(?:campaign chief|chief of staff|aide|associate|ally)\b",
+    )
+    if re.search(
+        rf"\b{query_pattern}\b[^.]*\b(?:campaign chief|chief of staff|aide|associate|ally)\b",
+        combined,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    direct_implication_markers = (
+        "accused",
+        "implicated",
+        "linked to",
+        "charged",
+        "arrested",
+        "dismissed",
+        "sanctioned",
+        "convicted",
+        "under investigation",
+        "prosecuted",
+        "laundered",
+        "bribery saga involving",
+    )
+    return any(re.search(pattern, combined, flags=re.IGNORECASE) for pattern in relation_patterns) and not any(
+        marker in lowered for marker in direct_implication_markers
+    )
+
+
+def _subject_is_discussing_not_implicated_in_crime(query: str, headline: str, text: str) -> bool:
+    """Return ``True`` when fraud/corruption appears only as a topic, not an allegation against the subject."""
+    combined = f"{headline}. {text}"
+    lowered = combined.lower()
+    if not _ordered_name_or_variant_match(query, combined):
+        return False
+    direct_implication_markers = (
+        "accused",
+        "implicated",
+        "linked to",
+        "charged",
+        "arrested",
+        "dismissed",
+        "sanctioned",
+        "convicted",
+        "under investigation",
+        "prosecuted",
+        "laundered",
+    )
+    if any(marker in lowered for marker in direct_implication_markers):
+        return False
+    topical_markers = (
+        "conference",
+        "keynote address",
+        "book review",
+        "profile,",
+        "radio 4 - profile",
+        "message to",
+        "attendees",
+        "fighting corruption",
+        "fraud conference",
+        "how fraud and corruption",
+        "recovered from corruption probes",
+        "recovery from corruption probes",
+        "anti-corruption drive",
+        "fight against graft",
+    )
+    if re.search(r"\s(?:-|–|—)\s*[A-Z][A-Za-z' -]+$", headline.strip()):
+        return True
+    return any(marker in lowered for marker in topical_markers)
+
+
 def _normalize_media_item(
     item: dict[str, Any],
     ranked_results: list[dict[str, Any]],
@@ -1352,11 +1823,23 @@ def _normalize_country(value: str) -> str:
         "USA": "US",
         "UNITED KINGDOM": "GB",
         "UK": "GB",
+        "INDIA": "IN",
+        "INDIAN": "IN",
+        "CHINA": "CN",
+        "CHINESE": "CN",
+        "UKRAINE": "UA",
+        "UKRAINIAN": "UA",
+        "GHANA": "GH",
+        "GHANAIAN": "GH",
+        "GERMANY": "DE",
+        "GERMAN": "DE",
+        "FRANCE": "FR",
+        "FRENCH": "FR",
     }
     return aliases.get(text, text[:2])
  
  
-def _resolve_country(value: str, inferred: str) -> str:
+def _resolve_country(value: str, inferred: str, preserve_explicit: bool = False) -> str:
     """Choose between a model-supplied country and a context-inferred country.
  
     Prefers the inferred value when it differs from the model-supplied value,
@@ -1372,18 +1855,22 @@ def _resolve_country(value: str, inferred: str) -> str:
     """
     normalized_value = _normalize_country(value)
     normalized_inferred = _normalize_country(inferred)
+    if preserve_explicit:
+        return normalized_value or normalized_inferred
     if normalized_inferred and normalized_value and normalized_inferred != normalized_value:
         return normalized_inferred
     return normalized_value or normalized_inferred
  
  
-def _normalize_links(current: list[str], ranked_results: list[Any]) -> list[str]:
+def _normalize_links(query: str, current: list[str], ranked_results: list[Any]) -> list[str]:
     """Return a clean deduplicated list of source URLs.
- 
+
     Falls back to the URLs of the top 5 ranked results when the model-supplied
-    list is empty.
- 
+    list is empty, but only keeps results that still look related to the
+    screened subject.
+
     Args:
+        query:          Canonical name of the screened subject.
         current:        Model-supplied links list.
         ranked_results: Ranked Exa result objects.
  
@@ -1392,7 +1879,15 @@ def _normalize_links(current: list[str], ranked_results: list[Any]) -> list[str]
     """
     links = [link for link in current if isinstance(link, str) and link.strip()]
     if not links:
-        links = [getattr(item, "url", "") for item in ranked_results[:5]]
+        candidates = [
+            getattr(item, "url", "")
+            for item in ranked_results[:8]
+            if _result_has_subject_identity(query, item)
+        ]
+        # When we have stronger non-social pages, prefer those over incidental
+        # LinkedIn/profile links that merely mention the subject.
+        non_social = [url for url in candidates if not _is_social_profile_url(url)]
+        links = (non_social or candidates)[:5]
     return _unique_strings(links)
  
  
@@ -1467,6 +1962,9 @@ def _normalize_positions(
     if any(_is_local_government_position(position) for position in cleaned):
         cleaned = [position for position in cleaned if position.lower() != "minister"]
  
+    # Drop private-sector leadership titles that are not public offices.
+    cleaned = [position for position in cleaned if not _looks_like_private_sector_position_label(position)]
+
     # Drop placeholder LGA references like "Chairman of our Local Government Area".
     cleaned = [position for position in cleaned if not _has_generic_local_government_area(position)]
  
@@ -1737,6 +2235,18 @@ def _position_core_terms(position: str) -> list[str]:
     if not lowered_position:
         return []
     role_phrase = re.split(r"\b(?:of|for)\b", lowered_position, maxsplit=1)[0].strip()
+    multi_word_roles = (
+        "first lady",
+        "vice president",
+        "prime minister",
+        "director-general",
+        "director general",
+        "member of parliament",
+        "police commander",
+    )
+    for role in multi_word_roles:
+        if role in role_phrase:
+            return [role]
     terms = [
         term
         for term in re.findall(r"[A-Za-z][A-Za-z'-]+", role_phrase)
@@ -1774,10 +2284,27 @@ def _supports_direct_role_phrase(sentence: str, role_terms: list[str]) -> bool:
     Returns:
         ``True`` if an explicit office-assignment construction is found.
     """
+    lowered_sentence = str(sentence or "").lower()
+    if _has_campaign_or_aspirant_context(lowered_sentence):
+        strong_current_markers = (
+            "currently serves",
+            "current president",
+            "current governor",
+            "serves as",
+            "serving as",
+            "appointed",
+            "sworn in as",
+            "inaugurated as",
+            "holds the office of",
+            "incumbent",
+        )
+        if not any(marker in lowered_sentence for marker in strong_current_markers):
+            return False
+
     return any(
-        re.search(rf"\b(?:is|was|serves as|served as|appointed|sworn in as|holds the office of|current)\s+(?:the\s+)?{re.escape(term)}\b", sentence)
+        re.search(rf"\b(?:is|was|serves as|served as|serving as|appointed|sworn in as|holds the office of|current|currently serving as)\s+(?:the\s+)?{re.escape(term)}\b", sentence)
         or re.search(rf"\b{re.escape(term)}\s+of\b", sentence)
-        or re.search(rf"\b{re.escape(term)}\b", sentence) and len(role_terms) == 1 and term in {"president", "vice", "senator", "minister", "commissioner", "ambassador", "speaker"}
+        or re.search(rf"\b{re.escape(term)}\b", sentence) and len(role_terms) == 1 and term in {"senator", "minister", "commissioner", "ambassador", "speaker", "president", "governor", "prime minister", "vice president"}
         for term in role_terms
     )
  
@@ -1798,20 +2325,15 @@ def _subject_linked_to_role_phrase(query: str, sentence: str, role_terms: list[s
         ``True`` if the office phrase is linked to the queried person in the sentence.
     """
     lowered_sentence = sentence.lower()
-    query_pattern = re.escape(str(query or ""))
+    query_tokens = [part for part in re.findall(r"[A-Za-z][A-Za-z'-]+", str(query or "")) if len(part) > 1]
+    query_variants = [str(query or "")]
+    if len(query_tokens) >= 3:
+        query_variants.append(f"{query_tokens[0]} {query_tokens[-1]}")
+    query_patterns = [re.escape(variant) for variant in _unique_strings(query_variants) if variant]
     role_pattern = "|".join(re.escape(term) for term in role_terms)
     if not role_pattern:
         return False
- 
-    # Patterns that directly link the query name to the role phrase.
-    directional_patterns = [
-        rf"{query_pattern},?\s+(?:is|was|serves as|served as|appointed as|appointed|current)\s+(?:the\s+)?(?:{role_pattern})\b",
-        rf"{query_pattern},?\s+(?:the\s+)?(?:{role_pattern})\s+of\b",
-        rf"(?:the\s+)?(?:{role_pattern})\s+of\b[^.]*?\b{query_pattern}\b",
-    ]
-    if any(re.search(pattern, sentence, flags=re.IGNORECASE) for pattern in directional_patterns):
-        return True
- 
+
     # Relation bridge terms mean the role belongs to someone else, not the subject.
     blocked_bridge_terms = (
         "associate of",
@@ -1830,17 +2352,33 @@ def _subject_linked_to_role_phrase(query: str, sentence: str, role_terms: list[s
     )
     if any(term in lowered_sentence for term in blocked_bridge_terms):
         return False
- 
+
+    # Patterns that directly link the query name to the role phrase.
+    for query_pattern in query_patterns:
+        directional_patterns = [
+            rf"{query_pattern},?\s+(?:is|was|serves as|served as|appointed as|appointed|current)\s+(?:the\s+)?(?:{role_pattern})\b",
+            rf"{query_pattern}\b[^.]{{0,180}}\b(?:serving as|serves as|served as|is|was)\b[^.]{{0,80}}\b(?:{role_pattern})\b",
+            rf"{query_pattern},?\s+(?:the\s+)?(?:{role_pattern})\s+of\b",
+            rf"(?:the\s+)?(?:{role_pattern})\s+of\b[^.]*?\b{query_pattern}\b",
+        ]
+        if any(re.search(pattern, sentence, flags=re.IGNORECASE) for pattern in directional_patterns):
+            return True
+
     # Additional positional checks for governor and president (high-value roles).
-    if "governor" in role_terms and re.search(rf"\b{query_pattern}\b(?:\W+\w+){{0,4}}\W+governor of\b", sentence, flags=re.IGNORECASE):
-        return True
-    if "president" in role_terms and re.search(rf"\b{query_pattern}\b(?:\W+\w+){{0,4}}\W+president of\b", sentence, flags=re.IGNORECASE):
-        return True
- 
+    for query_pattern in query_patterns:
+        if "governor" in role_terms and re.search(rf"\b{query_pattern}\b(?:\W+\w+){{0,12}}\W+governor of\b", sentence, flags=re.IGNORECASE):
+            return True
+        if "president" in role_terms and re.search(rf"\b{query_pattern}\b(?:\W+\w+){{0,12}}\W+president of\b", sentence, flags=re.IGNORECASE):
+            return True
+
     # Single-token roles like senator often appear as appositives right after the name.
-    if len(role_terms) == 1 and role_terms[0] in {"senator", "minister", "commissioner", "ambassador", "speaker"}:
-        return re.search(rf"\b{query_pattern}\b[^.]*\b{re.escape(role_terms[0])}\b", lowered_sentence, flags=re.IGNORECASE) is not None
- 
+    if len(role_terms) == 1 and role_terms[0] in {"senator", "minister", "commissioner", "ambassador", "speaker", "president", "governor", "prime minister", "vice president"}:
+        return any(
+            re.search(rf"\b{query_pattern}\b(?:\W+\w+){{0,4}}\W+{re.escape(role_terms[0])}\b", lowered_sentence, flags=re.IGNORECASE) is not None
+            or re.search(rf"\b{re.escape(role_terms[0])}\b(?:\W+\w+){{0,4}}\W+{query_pattern}\b", lowered_sentence, flags=re.IGNORECASE) is not None
+            for query_pattern in query_patterns
+        )
+
     return False
  
  
@@ -1977,9 +2515,23 @@ def _has_campaign_or_aspirant_context(text: str) -> bool:
         for marker in (
             "sole candidate",
             "candidate for",
+            "run for president",
+            "running for president",
+            "ran for president",
+            "run for the position of president",
+            "declared his intention to run",
+            "declared her intention to run",
             "chairmanship candidate",
             "chairmanship aspirant",
             "aspirant",
+            "president-elect",
+            "president elect",
+            "presidential candidate",
+            "presidential aspirant",
+            "vice-presidential candidate",
+            "vice presidential candidate",
+            "running mate",
+            "flag bearer",
             "nomination form",
             "obtains chairmanship form",
             "obtains nomination form",
@@ -2008,18 +2560,8 @@ def _is_speculative_position(position: str, reasons: list[str], ranked_results: 
     if not lowered_position:
         return True
  
-    # Explicit whitelist — these positions are never treated as speculative.
-    if lowered_position in {
-        "president of nigeria",
-        "president of the federal republic of nigeria",
-        "vice president",
-        "senator",
-        "governor",
-        "member of parliament",
-    }:
-        return False
-    if lowered_position.startswith("governor of ") or lowered_position.startswith("president of "):
-        return False
+    # Narrow whitelist — keep only roles whose extraction path is already highly
+    # constrained and not commonly confused with campaign language.
     if _is_local_government_position(position):
         return False
     if lowered_position.startswith("police commander of "):
@@ -2032,7 +2574,23 @@ def _is_speculative_position(position: str, reasons: list[str], ranked_results: 
     evidence_chunks = [str(part or "") for part in reasons]
     evidence_chunks.extend(" ".join(_result_snippets(item)) for item in ranked_results[:5])
     lowered_evidence = " ".join(evidence_chunks).lower()
- 
+
+    # Former-office evidence should not be discarded as speculative. This keeps
+    # "former governor" / "former senator" style pages contributing to
+    # previous_positions even when the same article also discusses candidacy.
+    for chunk in evidence_chunks:
+        lowered_chunk = chunk.lower()
+        for term in relevant_terms:
+            if (
+                f"former {term}" in lowered_chunk
+                or f"ex-{term}" in lowered_chunk
+                or f"served as {term}" in lowered_chunk
+                or f"served as the {term}" in lowered_chunk
+                or f"previously served as {term}" in lowered_chunk
+                or f"previously served as the {term}" in lowered_chunk
+            ):
+                return False
+
     # "Minister" is a high-ambiguity label that must appear with explicit current-office
     # language to be accepted.
     if lowered_position == "minister":
@@ -2041,17 +2599,28 @@ def _is_speculative_position(position: str, reasons: list[str], ranked_results: 
         if "current minister" not in lowered_evidence and "serves as minister" not in lowered_evidence and "appointed minister" not in lowered_evidence:
             return True
  
-    # For other positions, reject if the evidence only discusses the position
-    # speculatively without also confirming the subject holds it.
+    # For other positions, reject only when we see speculative role discussion
+    # and never see a strong non-speculative support sentence for the same role.
+    speculative_found = False
+    strong_support_found = False
     for chunk in evidence_chunks:
-        lowered_chunk = chunk.lower()
-        if not any(term in lowered_chunk for term in relevant_terms):
-            continue
-        if any(pattern in lowered_chunk for pattern in SPECULATIVE_POSITION_PATTERNS):
-            if not any(f"serves as {term}" in lowered_chunk or f"is {term}" in lowered_chunk for term in relevant_terms):
-                return True
- 
-    return False
+        for sentence in _iter_sentences(chunk):
+            lowered_sentence = sentence.lower()
+            if not any(term in lowered_sentence for term in relevant_terms):
+                continue
+            if any(
+                f"serves as {term}" in lowered_sentence
+                or f"serving as {term}" in lowered_sentence
+                or f"is {term}" in lowered_sentence
+                or f"was {term}" in lowered_sentence
+                or f"{term} of" in lowered_sentence
+                for term in relevant_terms
+            ):
+                strong_support_found = True
+            if any(pattern in lowered_sentence for pattern in SPECULATIVE_POSITION_PATTERNS):
+                speculative_found = True
+
+    return speculative_found and not strong_support_found
  
  
 # ---------------------------------------------------------------------------
@@ -2095,8 +2664,13 @@ def _normalize_organisation_or_party(
         governor_match = re.search(r"^Governor of (.+?)$", position, flags=re.IGNORECASE)
         if governor_match:
             return f"{_title_case_preserve(governor_match.group(1).replace(' State', '').strip())} State Government"
-    if any(position.lower().startswith("president of ") for position in positions):
-        return "Federal Republic of Nigeria"
+    for position in positions:
+        president_match = re.match(r"^President of (?:the )?(.+?)$", position, flags=re.IGNORECASE)
+        if president_match:
+            body = _title_case_preserve(president_match.group(1).strip())
+            body = re.sub(r"\bOf\b", "of", body)
+            body = re.sub(r"\bThe\b", "the", body)
+            return body
  
     if _looks_like_noise(candidate):
         return _fallback_public_body(positions, country)
@@ -2162,6 +2736,8 @@ def _extract_pep_evidence(query: str, results: list[Any]) -> dict[str, Any]:
     associates: list[str] = []
  
     for item in results:
+        if _profile_like_result_extends_query_to_different_name(query, item):
+            continue
         snippets = _result_snippets(item)
         source_url = getattr(item, "url", "") or ""
         # Only process snippets that reference the queried person directly.
@@ -2369,6 +2945,57 @@ def _middle_name_from_full_name(full_name: str, original_query: str) -> str:
     if len(full_tokens) == 3:
         return _title_case_preserve(full_tokens[1])
     return ""
+
+
+def _validate_middle_name(full_name: str, middle_name: str) -> str:
+    """Keep middle_name only when it fits the resolved canonical full name structure."""
+    candidate = _clean_placeholder_text(middle_name, "")
+    if not candidate:
+        return ""
+    full_tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(full_name or ""))]
+    candidate_tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(candidate or ""))]
+    if len(full_tokens) < 3 or not candidate_tokens:
+        return ""
+    expected_middle = [_title_case_preserve(token) for token in full_tokens[1:-1]]
+    observed_middle = [_title_case_preserve(token) for token in candidate_tokens]
+    return " ".join(observed_middle) if observed_middle == expected_middle else ""
+
+
+def _filter_other_names(query: str, names: list[str]) -> list[str]:
+    """Drop alternate names that only extend a short query into a different trailing surname."""
+    query_tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(query or "")) if len(token) > 1]
+    kept: list[str] = []
+    for value in names or []:
+        cleaned = _clean_person_name(value)
+        if not cleaned:
+            continue
+        candidate_name = _strip_name_prefixes(cleaned)
+        if len(query_tokens) == 2 and _query_is_prefix_of_longer_person_name(query_tokens, candidate_name):
+            continue
+        if not _names_equivalent(query, candidate_name):
+            continue
+        kept.append(cleaned)
+    return _unique_strings(kept)
+
+
+def _positions_supported_in_ranked_evidence(
+    query: str,
+    positions: list[str],
+    ranked_results: list[Any],
+    allow_former_markers: bool = False,
+) -> bool:
+    """Return ``True`` when at least one position is directly supported in ranked evidence."""
+    if not positions or not ranked_results:
+        return False
+    return any(
+        _position_supported_by_evidence(
+            query,
+            position,
+            ranked_results,
+            allow_former_markers=allow_former_markers,
+        )
+        for position in positions
+    )
  
  
 def _extract_biographic_facts(query: str, results: list[Any]) -> dict[str, Any]:
@@ -2396,6 +3023,8 @@ def _extract_biographic_facts(query: str, results: list[Any]) -> dict[str, Any]:
     # Collect only snippets that reference the queried person.
     relevant_snippets: list[str] = []
     for item in results[:6]:
+        if _profile_like_result_extends_query_to_different_name(query, item):
+            continue
         title = getattr(item, "title", "") or ""
         for snippet in _result_snippets(item):
             if _ordered_name_match(query, snippet) or _ordered_name_match(query, title):
@@ -2445,8 +3074,41 @@ def _extract_biographic_facts(query: str, results: list[Any]) -> dict[str, Any]:
         facts["gender"] = {"value": "Female", "confidence": "Medium"}
  
     return facts
- 
- 
+
+
+def _extract_alive_status_from_results(query: str, results: list[Any]) -> dict[str, str] | None:
+    """Extract an explicit alive/deceased signal from evidence snippets.
+
+    Only returns a value when the queried person is named in the same sentence
+    as a strong life-status cue, which keeps obituary-style signals from
+    bleeding across to nearby names in crowded articles.
+    """
+    for item in results[:6]:
+        title = getattr(item, "title", "") or ""
+        for snippet in _result_snippets(item):
+            for sentence in _iter_sentences(_combine_text(title, snippet)):
+                if not _ordered_name_or_variant_match(query, sentence):
+                    continue
+                lowered = sentence.lower()
+                if not _sentence_asserts_subject_death(query, sentence):
+                    continue
+
+                status = "Deceased"
+                date_of_death = ""
+                for pattern in (
+                    r"\b(?:died|passed away|was killed|was shot dead)\s+on\s+(\d{1,2}\s+[A-Z][a-z]+\s+\d{4})\b",
+                    r"\b(?:died|passed away|was killed|was shot dead)\s+on\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})\b",
+                    r"\bdate of death[:\s]+(\d{4}-\d{2}-\d{2})\b",
+                    r"\b(?:died|passed away|date of death[:\s]+)\s+(\d{4})\b",
+                ):
+                    match = re.search(pattern, sentence, flags=re.IGNORECASE)
+                    if match:
+                        date_of_death = _normalize_date_text(match.group(1))
+                        break
+                return {"status": status, "date_of_death": date_of_death}
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Date / age helpers
 # ---------------------------------------------------------------------------
@@ -2519,6 +3181,34 @@ def _normalize_alive_status(value: Any) -> dict[str, str]:
             "date_of_death": _clean_placeholder_text(value.get("date_of_death"), ""),
         }
     return {"status": "Unknown", "date_of_death": ""}
+
+
+def _merge_alive_status(current: Any, extracted: dict[str, str] | None) -> dict[str, str]:
+    """Merge deterministic life-status evidence into the contract field conservatively.
+
+    Deterministic evidence only overrides when it is stronger than the current
+    value, especially for explicit deceased signals that should beat a weak
+    model guess sourced from profile-style pages.
+    """
+    normalized = _normalize_alive_status(current)
+    if not extracted:
+        return normalized
+
+    extracted_status = _clean_placeholder_text(extracted.get("status"), "Unknown")
+    extracted_dod = _clean_placeholder_text(extracted.get("date_of_death"), "")
+    current_status = _clean_placeholder_text(normalized.get("status"), "Unknown")
+
+    if extracted_status == "Deceased":
+        normalized["status"] = "Deceased"
+        if extracted_dod:
+            normalized["date_of_death"] = extracted_dod
+        return normalized
+
+    if current_status in {"", "Unknown"} and extracted_status in {"Alive", "Deceased"}:
+        normalized["status"] = extracted_status
+        if extracted_dod:
+            normalized["date_of_death"] = extracted_dod
+    return normalized
  
  
 def _clean_placeholder_text(value: Any, default: str = "") -> str:
@@ -2559,13 +3249,30 @@ def _backfill_age_from_birth_year(
         Updated age confidence object dict.
     """
     current = _normalize_confidence_object(age_obj, "")
+    computed_age = _safe_current_age(date_of_birth, reference_date)
     if current["value"]:
-        return current
-    computed_age = _compute_age_from_dob(date_of_birth, reference_date)
+        if computed_age is None:
+            return current
+        try:
+            observed = int(str(current["value"]).strip())
+        except ValueError:
+            return {"value": str(computed_age), "confidence": "Low" if re.fullmatch(r"\d{4}", str(date_of_birth or "").strip()) else "Medium"}
+        if abs(observed - computed_age) <= 2:
+            return current
+        return {"value": str(computed_age), "confidence": "Low" if re.fullmatch(r"\d{4}", str(date_of_birth or "").strip()) else "Medium"}
+    computed_age = computed_age
     if computed_age is None:
         return current
     confidence = "Low" if re.fullmatch(r"\d{4}", str(date_of_birth or "").strip()) else "Medium"
     return {"value": str(computed_age), "confidence": confidence}
+
+
+def _safe_current_age(date_of_birth: str, reference_date: str) -> int | None:
+    """Use the fresher of evidence recency and today's date for age calculation."""
+    ref = str(reference_date or "")[:10]
+    today = datetime.now().date().isoformat()
+    chosen_reference = ref if ref and ref > today else today
+    return _compute_age_from_dob(date_of_birth, chosen_reference)
  
  
 # ---------------------------------------------------------------------------
@@ -2973,13 +3680,14 @@ def _ordered_name_match(query: str, candidate: str) -> bool:
         if all(_name_token_match(query_parts[offset], candidate_parts[index + offset]) for offset in range(window)):
             return True
  
-    # For two-token queries, allow one middle name between first and last.
+    # For two-token queries, allow one or more middle names between first and last.
     if len(query_parts) == 2 and len(candidate_parts) >= 3:
-        return any(
-            _name_token_match(query_parts[0], candidate_parts[index])
-            and _name_token_match(query_parts[1], candidate_parts[index + 2])
-            for index in range(len(candidate_parts) - 2)
-        )
+        for index in range(len(candidate_parts) - 1):
+            if not _name_token_match(query_parts[0], candidate_parts[index]):
+                continue
+            for end_index in range(index + 2, min(len(candidate_parts), index + 5)):
+                if _name_token_match(query_parts[1], candidate_parts[end_index]):
+                    return True
     return False
  
  
@@ -3176,7 +3884,11 @@ def _extract_positions_from_reasons(reasons: list[str]) -> dict[str, list[str]]:
  
     for reason in reasons:
         lowered = str(reason or "").lower()
- 
+        generic_bare_president = re.search(
+            r"personally holds or held public office:\s*president(?:[.,]|$)",
+            lowered,
+        )
+
         # Skip association-bridge sentences unless they also explicitly describe
         # a position personally held by the subject.
         if any(bridge in lowered for bridge in (
@@ -3197,17 +3909,47 @@ def _extract_positions_from_reasons(reasons: list[str]) -> dict[str, list[str]]:
             or "president of nigeria" in lowered
             or "president, federal republic of nigeria" in lowered
             or "president of the federal republic of nigeria" in lowered
+            or generic_bare_president
             or "personally holds or held public office: president of nigeria" in lowered
         ):
             current.append("President of the Federal Republic of Nigeria")
+
+        president_country_match = re.search(
+            r"\b(?:\d{1,2}(?:st|nd|rd|th)\s+)?president of (?:the )?([a-z .'-]+)\b",
+            lowered,
+        )
+        if president_country_match:
+            country_name = _title_case_preserve(president_country_match.group(1).strip(" ,.;:"))
+            is_former_presidency = (
+                "former president" in lowered
+                or "vice president" in lowered and "president of the republic of ghana" in lowered
+            )
+            label = (
+                "President of the Federal Republic of Nigeria"
+                if country_name.lower() == "federal republic of nigeria"
+                else f"President of the {country_name}" if country_name else ""
+            )
+            if label:
+                if is_former_presidency and not any(
+                    marker in lowered for marker in ("current president", "serves as", "serving as", "incumbent")
+                ):
+                    previous.append(label)
+                else:
+                    current.append(label)
  
         if "vice president" in lowered and "former vice president" not in lowered:
             current.append("Vice President")
+        elif "former vice president" in lowered or "served as vice president" in lowered:
+            previous.append("Vice President")
  
         # Governor pattern — only if no former-governor language
         governor_match = re.search(r"\bgovernor of ([a-z .'-]+state)\b", lowered)
         if governor_match and "former governor" not in lowered and "ex-governor" not in lowered:
-            current.append(f"Governor of {_title_case_preserve(governor_match.group(1).strip())}")
+            governor_label = f"Governor of {_title_case_preserve(governor_match.group(1).strip())}"
+            if "personally holds or held public office:" in lowered and "president" in lowered:
+                previous.append("Governor")
+            else:
+                current.append(governor_label)
  
         # Director-General pattern
         dg_match = re.search(r"\bdirector-general of ([a-z0-9&' .-]+)", lowered)
@@ -3252,7 +3994,10 @@ def _extract_positions_from_reasons(reasons: list[str]) -> dict[str, list[str]]:
             current.append("Member of the House of Representatives")
  
         if "current senator" in lowered or "serves as senator" in lowered or re.search(r"\bis senator\b", lowered):
-            current.append("Senator")
+            if "personally holds or held public office:" in lowered and "president" in lowered:
+                previous.append("Senator")
+            else:
+                current.append("Senator")
  
         # Previous roles
         if any(phrase in lowered for phrase in (
@@ -3296,6 +4041,7 @@ def _normalize_reasons(reasons: list[str], current_positions: list[str]) -> list
 def _finalize_pep_reasons(
     reasons: list[str],
     current_positions: list[str],
+    previous_positions: list[str],
     pep_association: bool,
 ) -> list[str]:
     """Ensure the human-readable reason strings agree with the final PEP classification.
@@ -3306,8 +4052,9 @@ def _finalize_pep_reasons(
  
     Args:
         reasons:           Current reason string list.
-        current_positions: Confirmed current position labels.
-        pep_association:   Whether the final classification is PEP association.
+        current_positions:  Confirmed current position labels.
+        previous_positions: Confirmed previous position labels.
+        pep_association:    Whether the final classification is PEP association.
  
     Returns:
         Finalised, deduplicated list of reason strings.
@@ -3315,6 +4062,52 @@ def _finalize_pep_reasons(
     normalized = _normalize_reasons(_unique_strings(reasons or []), current_positions)
     if pep_association:
         return normalized
+    if current_positions and normalized:
+        reason_positions = _extract_positions_from_reasons(normalized)
+        reason_current_keys = {
+            _position_equivalence_key(position)
+            for position in reason_positions.get("current", [])
+        }
+        current_keys = {
+            _position_equivalence_key(position)
+            for position in current_positions
+        }
+        if reason_current_keys and not (reason_current_keys & current_keys):
+            return [f"Holds the position of {position}" for position in current_positions[:3]]
+        current_role_terms = {
+            term
+            for position in current_positions
+            for term in _position_core_terms(position)
+        }
+        if current_role_terms and not any(
+            any(re.search(rf"\b{re.escape(term)}\b", str(reason or "").lower()) for term in current_role_terms)
+            for reason in normalized
+        ):
+            return [f"Holds the position of {position}" for position in current_positions[:3]]
+    if current_positions:
+        filtered = [
+            reason
+            for reason in normalized
+            if not any(marker in reason.lower() for marker in (
+                "known associate of",
+                "close associate of",
+                "immediate family member",
+                "no pep nexus identified",
+                "no clear evidence of a pep match",
+                "insufficient information",
+                "father of",
+                "mother of",
+                "brother of",
+                "sister of",
+                "son of",
+                "daughter of",
+                "wife of",
+                "husband of",
+                "spouse of",
+            ))
+        ]
+        if filtered:
+            return filtered
     # Replace misleading negative/association reasons when direct positions are confirmed.
     if current_positions and (
         not normalized
@@ -3331,6 +4124,51 @@ def _finalize_pep_reasons(
         )
     ):
         return [f"Holds the position of {position}" for position in current_positions[:3]]
+    if previous_positions and (
+        not normalized
+        or any(
+            any(marker in reason.lower() for marker in (
+                "insufficient information",
+                "no pep nexus identified",
+                "no clear evidence of a pep match",
+                "known associate of",
+                "immediate family member",
+                "close associate of",
+            ))
+            for reason in normalized
+        )
+    ):
+        return [f"Previously held the position of {position}" for position in previous_positions[:3]]
+    if previous_positions and normalized:
+        previous_role_terms = {
+            term
+            for position in previous_positions
+            for term in _position_core_terms(position)
+        }
+        filtered = [
+            reason
+            for reason in normalized
+            if not any(marker in reason.lower() for marker in (
+                "known associate of",
+                "close associate of",
+                "immediate family member",
+                "father of",
+                "mother of",
+                "brother of",
+                "sister of",
+                "son of",
+                "daughter of",
+                "wife of",
+                "husband of",
+                "spouse of",
+            ))
+        ]
+        if filtered and any(
+            any(re.search(rf"\b{re.escape(term)}\b", str(reason or "").lower()) for term in previous_role_terms)
+            for reason in filtered
+        ):
+            return filtered
+        return [f"Previously held the position of {position}" for position in previous_positions[:3]]
     return normalized
  
  
@@ -3362,6 +4200,30 @@ def _extract_relationships_from_reasons(reasons: list[str]) -> tuple[list[str], 
         _unique_strings([name for name in relatives if _looks_like_person_name(name)]),
         _unique_strings([name for name in associates if _looks_like_person_name(name)]),
     )
+
+
+def _relationship_basis_from_reason_text(reasons: list[str]) -> str:
+    """Recover a simple association basis string directly from reason text."""
+    for reason in reasons or []:
+        lowered = str(reason or "").lower()
+        for term in KINSHIP_TERMS:
+            match = re.search(
+                rf"\b{term}\s+of\s+([A-Z][A-Za-z' .-]{{3,80}})",
+                str(reason or ""),
+                flags=re.IGNORECASE,
+            )
+            if match:
+                return f"{term} of {_clean_person_name(match.group(1))}"
+        for term in ASSOCIATE_TERMS:
+            if term in lowered:
+                match = re.search(
+                    rf"\b{re.escape(term)}\s+of\s+([A-Z][A-Za-z' .-]{{3,80}})",
+                    str(reason or ""),
+                    flags=re.IGNORECASE,
+                )
+                if match:
+                    return f"{term} of {_clean_person_name(match.group(1))}"
+    return ""
  
  
 def _explicit_relationship_basis_from_results(query: str, results: list[Any]) -> str:
@@ -3381,14 +4243,17 @@ def _explicit_relationship_basis_from_results(query: str, results: list[Any]) ->
     """
     query_pattern = re.escape(str(query or ""))
     for item in results:
+        title = getattr(item, "title", "") or ""
         for snippet in _result_snippets(item):
-            for sentence in _iter_sentences(snippet):
+            for sentence in _iter_sentences(f"{title} {snippet}"):
                 if not _ordered_name_or_variant_match(query, sentence):
                     continue
                 for term in KINSHIP_TERMS:
+                    qualifier_pattern = r"(?:(?:elder|younger|late|only surviving|surviving)\s+)?"
                     patterns = [
-                        rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{term}\s+of\s+([A-Z][A-Za-z' .-]{{3,80}})",
-                        rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{term}\s+of\s+(?:President|Governor|Senator|Minister|Vice President|Prime Minister)\s+([A-Z][A-Za-z' .-]{{3,80}})",
+                        rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{qualifier_pattern}{term}\s+of\s+([A-Z][A-Za-z' .-]{{3,80}})",
+                        rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{qualifier_pattern}{term}\s+of\s+(?:President|Governor|Senator|Minister|Vice President|Prime Minister|Commissioner)\s+([A-Z][A-Za-z' .-]{{3,80}})",
+                        rf"{query_pattern}[^.]*?\b{qualifier_pattern}{term}\s+of\s+(?:the\s+state'?s\s+)?(?:[a-z,&' .-]+?,\s+)([A-Z][A-Za-z' .-]{{3,80}})",
                     ]
                     for pattern in patterns:
                         match = re.search(pattern, sentence, flags=re.IGNORECASE)
@@ -3399,6 +4264,12 @@ def _explicit_relationship_basis_from_results(query: str, results: list[Any]) ->
                             continue
                         position = _extract_public_office_hint(sentence, relative_name)
                         return f"{term} of {relative_name}{f', {position}' if position else ''}"
+                    if re.search(rf"\b{qualifier_pattern}{term}\s+of\b", sentence, flags=re.IGNORECASE):
+                        extracted_names = _extract_named_relationships_from_sentence(query, sentence, (term,))
+                        if extracted_names:
+                            relative_name = extracted_names[0]
+                            position = _extract_public_office_hint(sentence, relative_name)
+                            return f"{term} of {relative_name}{f', {position}' if position else ''}"
     return ""
  
  
@@ -3438,9 +4309,18 @@ def _has_direct_identity_support(
     if not query_tokens:
         return False
  
-    evidence_chunks = [*reasons, *current_positions]
+    def _direct_identity_name_match(subject_query: str, chunk: str) -> bool:
+        if _ordered_name_match(subject_query, chunk):
+            return True
+        query_parts = [part for part in re.findall(r"[A-Za-z][A-Za-z'-]+", str(subject_query or "")) if len(part) > 1]
+        if len(query_parts) >= 3:
+            return _ordered_name_match(f"{query_parts[0]} {query_parts[-1]}", chunk)
+        return False
+
+    ranked_evidence_chunks: list[str] = []
     for item in ranked_results:
-        evidence_chunks.extend(_result_snippets(item))
+        ranked_evidence_chunks.extend(_result_snippets(item))
+    evidence_chunks = ranked_evidence_chunks or [*reasons, *current_positions]
  
     support_count = 0
     conflicting_pep_name = False
@@ -3450,7 +4330,7 @@ def _has_direct_identity_support(
         overlap = sum(1 for token in query_tokens if token in lowered)
         if overlap >= max(1, min(2, len(query_tokens))):
             support_count += 1
-        if _ordered_name_match(query, chunk):
+        if _direct_identity_name_match(query, chunk):
             support_count += 2
         if any(keyword in lowered for keyword in _all_pep_keywords()):
             # Detect another plausible PEP name in the same passage.
@@ -3461,9 +4341,9 @@ def _has_direct_identity_support(
                     break
  
     # Hard requirement: at least one ordered full-name match must exist in the evidence.
-    if ranked_results and not any(_ordered_name_match(query, chunk) for chunk in evidence_chunks):
+    if ranked_results and not any(_direct_identity_name_match(query, chunk) for chunk in ranked_evidence_chunks):
         return False
-    if current_positions and any(_ordered_name_match(query, chunk) for chunk in evidence_chunks):
+    if current_positions and any(_direct_identity_name_match(query, chunk) for chunk in evidence_chunks):
         return True
     if support_count >= 3:
         return True
@@ -3527,14 +4407,16 @@ def _all_pep_keywords() -> tuple[str, ...]:
     return tuple(keyword for keywords in PEP_RISK_TAXONOMY.values() for keyword in keywords)
  
  
-def _extract_additional_information(results: list[Any]) -> dict[str, Any]:
+def _extract_additional_information(query: str, results: list[Any]) -> dict[str, Any]:
     """Pull social profile links and lightweight non-adverse achievements from evidence.
- 
+
     Scans ranked result URLs for social media domains and result titles for
     lightweight achievement language (awards, founding, office-holder mentions)
-    that does not contain adverse keywords.
- 
+    that does not contain adverse keywords and still appear to refer to the
+    screened person.
+
     Args:
+        query:   Canonical name of the screened subject.
         results: Ranked Exa result objects.
  
     Returns:
@@ -3550,8 +4432,19 @@ def _extract_additional_information(results: list[Any]) -> dict[str, Any]:
     for item in results:
         url = getattr(item, "url", "") or ""
         lowered = url.lower()
+        identity_text = _combine_text(
+            getattr(item, "title", "") or "",
+            getattr(item, "text", "") or "",
+            " ".join(getattr(item, "highlights", []) or []),
+            url,
+        )
         for domain, field_name in SOCIAL_DOMAINS.items():
-            if domain in lowered and not additional[field_name]:
+            if (
+                domain in lowered
+                and not additional[field_name]
+                and _result_has_subject_identity(query, item)
+                and _url_slug_supports_name(query, url)
+            ):
                 additional[field_name] = {
                     "url": url,
                     "confidence": "High" if _trusted_source(url) else "Medium",
@@ -3559,12 +4452,191 @@ def _extract_additional_information(results: list[Any]) -> dict[str, Any]:
         title = str(getattr(item, "title", "") or "").strip()
         lowered_title = title.lower()
         # Only include titles that are clearly positive/neutral and mention a notable event.
-        if title and len(title) < 140 and not any(keyword in lowered_title for keyword in NEGATIVE_KEYWORDS) and any(
-            token in lowered_title for token in ("award", "founded", "chair", "minister", "member of parliament", "president")
+        if (
+            title
+            and len(title) < 140
+            and _result_has_subject_identity(query, item)
+            and not any(keyword in lowered_title for keyword in NEGATIVE_KEYWORDS)
+            and any(
+                token in lowered_title
+                for token in ("award", "founded", "chair", "minister", "member of parliament", "president")
+            )
         ):
             additional["notable_achievements"].append(title)
     additional["notable_achievements"] = _unique_strings(additional["notable_achievements"])[:5]
     return additional
+
+
+def _result_has_subject_identity(query: str, item: Any) -> bool:
+    """Return ``True`` when a ranked result still looks like it is about the subject."""
+    if _profile_like_result_extends_query_to_different_name(query, item):
+        return False
+    identity_text = _combine_text(
+        getattr(item, "title", "") or "",
+        getattr(item, "text", "") or "",
+        " ".join(getattr(item, "highlights", []) or []),
+        getattr(item, "url", "") or "",
+    )
+    return (
+        _ordered_name_or_variant_match(query, identity_text)
+        or _full_name_match(query, identity_text)
+        or (_name_tokens_match(query, identity_text) and not _surname_collision_detected(query, identity_text))
+    )
+
+
+def _is_social_profile_url(url: str) -> bool:
+    lowered = str(url or "").lower()
+    return any(domain in lowered for domain in SOCIAL_DOMAINS)
+
+
+def _url_slug_supports_name(query: str, url: str) -> bool:
+    """Require profile-style URLs to carry the subject name in their slug."""
+    lowered_url = str(url or "").lower()
+    query_tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(query or "").lower()) if len(token) > 1]
+    if not lowered_url or not query_tokens:
+        return False
+    slug = lowered_url.rsplit("/", 1)[-1]
+    return all(token in slug for token in query_tokens[:2]) or (
+        len(query_tokens) >= 2 and query_tokens[0] in slug and query_tokens[-1] in slug
+    )
+
+
+def _profile_like_result_extends_query_to_different_name(query: str, item: Any) -> bool:
+    """Reject profile-style pages where a two-token query is only a prefix of a longer full name."""
+    query_tokens = [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(query or "")) if len(token) > 1]
+    if len(query_tokens) != 2 or any("-" in token for token in query_tokens):
+        return False
+    title = str(getattr(item, "title", "") or "")
+    text = str(getattr(item, "text", "") or "")
+    url = str(getattr(item, "url", "") or "")
+    lowered_url = url.lower()
+    looks_profile_like = any(marker in lowered_url for marker in ("linkedin.com", "/profile", "biography", "/profiles/", "/team/"))
+    if not looks_profile_like and not any(word in title.lower() for word in ("biography", "profile")):
+        return False
+    return _query_is_prefix_of_longer_person_name(query_tokens, f"{title} {text}") or _slug_extends_two_token_query(query_tokens, url)
+
+
+def _query_is_prefix_of_longer_person_name(query_tokens: list[str], text: str) -> bool:
+    ignored_descriptors = {
+        "profile",
+        "biography",
+        "official",
+        "page",
+        "team",
+        "office",
+        "government",
+        "administration",
+        "news",
+    }
+    first, last = [token.lower() for token in query_tokens]
+    raw_text = str(text or "")
+    patterns = (
+        rf"\b{re.escape(query_tokens[0])}\s+{re.escape(query_tokens[1])}\s+([A-Z][A-Za-z'-]+)\b",
+        rf"\b{re.escape(query_tokens[1])}\s+{re.escape(query_tokens[0])}\s+([A-Z][A-Za-z'-]+)\b",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, raw_text):
+            third = match.group(1).lower()
+            if third not in {first, last} and third not in ignored_descriptors:
+                return True
+    return False
+
+
+def _slug_extends_two_token_query(query_tokens: list[str], url: str) -> bool:
+    ignored_descriptors = {
+        "profile",
+        "profiles",
+        "biography",
+        "official",
+        "page",
+        "team",
+        "office",
+        "government",
+        "administration",
+        "news",
+    }
+    slug_tokens = [token.lower() for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(url or ""))]
+    if len(slug_tokens) < 3:
+        return False
+    first, last = [token.lower() for token in query_tokens]
+    for index in range(len(slug_tokens) - 2):
+        a, b, c = slug_tokens[index:index + 3]
+        if a == first and b == last and c not in {first, last} and c not in ignored_descriptors:
+            return True
+        if a == last and b == first and c not in {first, last} and c not in ignored_descriptors:
+            return True
+    return False
+
+
+def _education_entry_supported_by_results(query: str, entry: dict[str, Any], ranked_results: list[Any]) -> bool:
+    """Keep education entries only when their source page still looks like the same person."""
+    source = str((entry or {}).get("source", "") or "").strip()
+    if not source:
+        return True
+    for item in ranked_results:
+        if str(getattr(item, "url", "") or "").strip() == source:
+            if not _result_has_subject_identity(query, item):
+                return False
+            lowered = _combine_text(
+                getattr(item, "title", "") or "",
+                getattr(item, "text", "") or "",
+            )
+            if any(marker in lowered for marker in (
+                "mourn", "condole", "condoles", "condolence", "passing of", "passed away",
+                "death", "dies", "died", "burial", "funeral", "obituary",
+            )):
+                return False
+            return True
+    return True
+
+
+def _filter_supported_titles(
+    titles: list[str],
+    current_positions: list[str],
+    previous_positions: list[str],
+) -> list[str]:
+    """Drop unsupported role-like titles while keeping short honorifics and matching offices."""
+    supported_positions = {
+        _position_equivalence_key(position)
+        for position in [*(current_positions or []), *(previous_positions or [])]
+    }
+    kept: list[str] = []
+    for title in titles or []:
+        cleaned = _clean_position_label(title)
+        if not cleaned:
+            continue
+        if _position_equivalence_key(cleaned) in supported_positions:
+            kept.append(cleaned)
+            continue
+        if re.fullmatch(r"[A-Z]{2,6}", cleaned) or len(cleaned.split()) == 1:
+            kept.append(cleaned)
+    return _unique_strings(kept)
+
+
+def _sentence_asserts_subject_death(query: str, sentence: str) -> bool:
+    """Return ``True`` only when the sentence says the subject is the deceased person."""
+    lowered = str(sentence or "").lower()
+    if any(
+        phrase in lowered
+        for phrase in ("mourns", "mourned", "mourning", "tribute", "tributes", "condolence", "condolences", "accompany")
+    ):
+        return False
+    query_pattern = re.escape(str(query or ""))
+    if re.search(
+        rf"{query_pattern}'s\s+(?:mother|father|brother|sister|son|daughter|wife|husband|spouse|campaign chief|aide|associate)\b[^.]*\b(?:died|passed away|was killed|was shot dead|shot dead)\b",
+        sentence,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    death_patterns = (
+        rf"{query_pattern}[^.]{{0,80}}\b(?:died|passed away|was killed|was shot dead|shot dead)\b",
+        rf"\b(?:late|deceased)\s+{query_pattern}\b",
+        rf"\b(?:funeral|burial)\s+(?:of|for)\s+{query_pattern}\b",
+        rf"{query_pattern}[^.]{{0,80}}\b(?:buried)\b",
+    )
+    if any(re.search(pattern, sentence, flags=re.IGNORECASE) for pattern in death_patterns):
+        return True
+    return False
  
  
 def _extract_organisation_from_text(text: str) -> str:
@@ -3620,6 +4692,14 @@ def _extract_education_from_text(text: str, source_url: str) -> list[dict[str, A
         r"\b(?:from|at)\s+([A-Z][A-Za-z&'().-]*(?:\s+(?:of|for|and|the|[A-Z][A-Za-z&'().-]*)){0,8}\s+(?:University|College|Institute|School|Academy|Administration))\b",
     )
     lowered = text.lower()
+
+    # Condolence / obituary pages often mention other people's biographies and
+    # should not be mined for the screened subject's education history.
+    if any(marker in lowered for marker in (
+        "mourn", "condole", "condoles", "condolence", "passing of", "passed away",
+        "death", "dies", "died", "burial", "funeral", "obituary",
+    )):
+        return entries
  
     # Skip snippets with no education signal words.
     if "graduated" not in lowered and "degree" not in lowered and "diploma" not in lowered and "university" not in lowered:
@@ -3709,6 +4789,13 @@ def _extract_positions_from_text(query: str, text: str, title: str = "") -> list
                 and _subject_linked_to_role_phrase(query, nearby_heading_context, ["vice president"])
             ):
                 positions.append("Vice President")
+            if (
+                "senator" in lowered_line
+                and "former senator" not in lowered_line
+                and "ex-senator" not in lowered_line
+                and _subject_linked_to_role_phrase(query, nearby_heading_context, ["senator"])
+            ):
+                positions.append("Senator")
             governor_match = re.search(r"governor of ([A-Z][A-Za-z' -]+State)", line)
             if (
                 governor_match
@@ -3835,6 +4922,7 @@ def _extract_positions_from_text(query: str, text: str, title: str = "") -> list
             "president of the federal republic of nigeria",
             "current president of nigeria",
             "president of nigeria",
+            "nigeria's president",
         )) and _supports_direct_role_phrase(lowered_sentence, ["president"]) and _subject_linked_to_role_phrase(query, sentence, ["president"]):
             positions.append("President of the Federal Republic of Nigeria")
  
@@ -3843,7 +4931,23 @@ def _extract_positions_from_text(query: str, text: str, title: str = "") -> list
         if president_match and _supports_direct_role_phrase(lowered_sentence, ["president"]) and _subject_linked_to_role_phrase(query, sentence, ["president"]):
             country_name = _title_case_preserve(president_match.group(1).strip())
             positions.append(f"President of the {country_name}")
- 
+
+        if (
+            "senator" in lowered_sentence
+            and "former senator" not in lowered_sentence
+            and "ex-senator" not in lowered_sentence
+            and not _has_former_service_marker(lowered_sentence)
+            and _subject_linked_to_role_phrase(query, sentence, ["senator"])
+        ):
+            positions.append("Senator")
+
+        if (
+            "member of the 10th nigeria national assembly" in lowered_sentence
+            or ("national assembly" in lowered_sentence and "senatorial district" in lowered_sentence)
+            or "first elected female senator" in lowered_sentence
+        ) and not _has_former_service_marker(lowered_sentence) and (direct_subject or contextual_subject):
+            positions.append("Senator")
+
         # Vice President
         if (
             "vice president" in lowered_sentence
@@ -3914,6 +5018,41 @@ def _normalize_service_commission_body(body: str, context: str = "") -> str:
     if cleaned.lower() == "local government service commission" and "lagos state" in lowered_context:
         return "Lagos State Local Government Service Commission"
     return cleaned
+
+
+def _looks_like_private_sector_position_label(position: str) -> bool:
+    """Return ``True`` when a normalized position clearly belongs to a private organisation."""
+    lowered = str(position or "").lower()
+    if not lowered:
+        return False
+    public_exceptions = (
+        "world trade organization",
+        "world bank",
+        "federal reserve",
+        "central bank",
+        "european commission",
+        "nigeria police",
+        "police force",
+        "ministry",
+        "government",
+        "parliament",
+        "national assembly",
+        "state assembly",
+        "local government",
+        "local council development area",
+        "local government service commission",
+        "public corporation",
+        "government-owned corporation",
+        "state-owned corporation",
+    )
+    if any(marker in lowered for marker in public_exceptions):
+        return False
+    private_markers = (
+        "group", "plc", "limited", "ltd", "llc", "inc", "company",
+        "holdings", "ventures", "capital", "foundation", "university",
+        "college", "school", "hotel", "resort", "club",
+    )
+    return any(marker in lowered for marker in private_markers)
  
  
 def _extract_previous_positions_from_text(query: str, text: str, title: str = "") -> list[str]:
@@ -3947,14 +5086,14 @@ def _extract_previous_positions_from_text(query: str, text: str, title: str = ""
             "former senator", "ex-senator", "from senator to president",
             "former senator and governor", "former senator and ex-governor",
             "former governor and senator", "ex-governor and senator",
-        )) or "senator for" in lowered_sentence or "senatorial candidate" in lowered_sentence:
+        )) or "senator for" in lowered_sentence or "senatorial candidate" in lowered_sentence or "previously served as senator" in lowered_sentence:
             previous.append("Senator")
  
         if any(phrase in lowered_sentence for phrase in (
             "former governor", "ex-governor", "from governor to president",
             "former senator and governor", "former senator and ex-governor",
             "former governor and senator", "ex-governor and senator",
-        )) or "served as the governor of" in lowered_sentence or "served as governor of" in lowered_sentence or (
+        )) or "served as the governor of" in lowered_sentence or "served as governor of" in lowered_sentence or "previously served as the governor of" in lowered_sentence or "previously served as governor of" in lowered_sentence or (
             "bowed out as" in lowered_sentence and "governor" in lowered_sentence
         ):
             previous.append("Governor")
@@ -4016,13 +5155,15 @@ def _extract_named_relationships_from_sentence(
     if query.lower() not in sentence.lower():
         return found
  
+    qualifier_pattern = r"(?:(?:elder|younger|late|only surviving|surviving)\s+)?"
     for term in relationship_terms:
         patterns = [
-            rf"{query_pattern}'s\s+([A-Z][A-Za-z' -]{{2,60}})\s+{term}",
-            rf"{query_pattern}'s\s+(?:the\s+)?{term}\s+([A-Z][A-Za-z' -]{{2,60}})",
-            rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{term}\s+of\s+([A-Z][A-Za-z' -]{{2,60}})",
-            rf"([A-Z][A-Za-z' -]{{2,60}}),?\s+(?:the\s+)?{term}\s+of\s+{query_pattern}",
-            rf"{term}\s+([A-Z][A-Za-z' -]{{2,60}})\s+of\s+{query_pattern}",
+            rf"{query_pattern}'s\s+([A-Z][A-Za-z' -]{{2,60}})\s+{qualifier_pattern}{term}",
+            rf"{query_pattern}'s\s+(?:the\s+)?{qualifier_pattern}{term}\s+([A-Z][A-Za-z' -]{{2,60}})",
+            rf"{query_pattern},?\s+(?:is\s+)?(?:the\s+)?{qualifier_pattern}{term}\s+of\s+([A-Z][A-Za-z' -]{{2,60}})",
+            rf"([A-Z][A-Za-z' -]{{2,60}}),?\s+(?:the\s+)?{qualifier_pattern}{term}\s+of\s+{query_pattern}",
+            rf"{qualifier_pattern}{term}\s+([A-Z][A-Za-z' -]{{2,60}})\s+of\s+{query_pattern}",
+            rf"{query_pattern}[^.]*?\b{qualifier_pattern}{term}\s+of\s+(?:the\s+state'?s\s+)?(?:[a-z,&' .-]+?,\s+)([A-Z][A-Za-z' -]{{2,60}})",
         ]
         for pattern in patterns:
             for match in re.finditer(pattern, sentence, flags=re.IGNORECASE):
@@ -4190,24 +5331,56 @@ def _infer_country_from_context(
     links = links or []
     reasons = reasons or []
  
+    country_keywords = (
+        ("nigeria", "NG"),
+        ("nigerian", "NG"),
+        ("zambia", "ZM"),
+        ("zambian", "ZM"),
+        ("india", "IN"),
+        ("indian", "IN"),
+        ("china", "CN"),
+        ("chinese", "CN"),
+        ("ukraine", "UA"),
+        ("ukrainian", "UA"),
+        ("ghana", "GH"),
+        ("ghanaian", "GH"),
+        ("united states", "US"),
+        ("american", "US"),
+        ("germany", "DE"),
+        ("german", "DE"),
+        ("france", "FR"),
+        ("french", "FR"),
+    )
     for item in results:
         haystack = " ".join(_result_snippets(item)).lower()
-        if "nigeria" in haystack or "nigerian" in haystack:
-            return "NG"
-        if "zambia" in haystack or "zambian" in haystack:
-            return "ZM"
- 
+        for keyword, code in country_keywords:
+            if keyword in haystack:
+                return code
+
     joined_reasons = " ".join(reasons).lower()
-    if "nigeria" in joined_reasons or "nigerian" in joined_reasons:
-        return "NG"
- 
+    for keyword, code in country_keywords:
+        if keyword in joined_reasons:
+            return code
+
     for link in links:
+        if isinstance(link, dict):
+            link = link.get("url") or link.get("source") or link.get("href") or ""
+        if not isinstance(link, str):
+            continue
         host = urlparse(link or "").netloc.lower()
         if host.endswith(".ng"):
             return "NG"
         if host.endswith(".zm"):
             return "ZM"
- 
+        if host.endswith(".in"):
+            return "IN"
+        if host.endswith(".cn"):
+            return "CN"
+        if host.endswith(".ua"):
+            return "UA"
+        if host.endswith(".gh"):
+            return "GH"
+
     return ""
  
  
@@ -4313,13 +5486,24 @@ def _clean_position_label(text: str) -> str:
         Normalised position label string.
     """
     text = str(text or "").strip()
+    text = re.sub(r"^(President of [^.]+?)\..*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(Governor of [^.]+?)\..*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(President of [A-Z][A-Za-z' -]+?)\s+(?:From|Since|In|For)\b.*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(Director-General of [A-Z][A-Za-z' -]+?)\s+(?:From|Since|In|For)\b.*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(Director-General of [A-Z][A-Za-z&' .-]+?)\s+(?:Ngozi Okonjo-Iweala Speaks|At A|Who|During|As She|Madame|Christine Lagarde|Resigned)\b.*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"^(President of the [A-Z][A-Za-z&' .-]+?)\s+(?:For Five Months|From|During|At A|Who|Resigned)\b.*$", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bSince\s+[A-Z][A-Za-z]+\b.*$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"^President of Nigeria\b", "President of the Federal Republic of Nigeria", text, flags=re.IGNORECASE)
+    text = re.sub(r"^President of the United States\b.*$", "President of the United States", text, flags=re.IGNORECASE)
+    text = re.sub(r"^President of the European Commission\b.*$", "President of the European Commission", text, flags=re.IGNORECASE)
     text = re.sub(r"Federal Republic Of Nigeria", "Federal Republic of Nigeria", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+of\s+Government of\s+", " of ", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+of\s+Federal Republic of Nigeria\b", " of the Federal Republic of Nigeria", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*\(LGAs\)", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*\([^)]*$", "", text)                          # Unclosed parenthesis
     text = re.sub(r"\b(of\s+[A-Z][A-Za-z' -]+)\s+\1\b", r"\1", text, flags=re.IGNORECASE)  # "of X of X" → "of X"
+    if re.match(r"^President of the Federal Republic of Nigeria\b", text, flags=re.IGNORECASE):
+        return "President of the Federal Republic of Nigeria"
     return text.strip(" ,.;:")
  
  
@@ -4335,6 +5519,7 @@ def _has_former_service_marker(text: str) -> bool:
     lowered = str(text or "").lower()
     return any(marker in lowered for marker in (
         "former", "ex-", "served as", "bowed out as",
+        "previously served as", "previously was", "previously held",
         "before his current position", "before her current position",
     ))
  

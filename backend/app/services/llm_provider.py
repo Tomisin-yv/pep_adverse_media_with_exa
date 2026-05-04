@@ -157,7 +157,7 @@ def _completion(
     )
  
  
-def parse_json_response(raw: str) -> dict[str, Any] | list[Any]:
+def parse_json_response(raw: Any) -> dict[str, Any] | list[Any]:
     """Parse raw model output into a Python dict or list, handling common LLM formatting artifacts.
  
     LLMs frequently wrap JSON in markdown code fences (```json ... ```) or
@@ -185,7 +185,10 @@ def parse_json_response(raw: str) -> dict[str, Any] | list[Any]:
         json.JSONDecodeError: If no valid JSON object or array can be extracted
                               from the response text after both stages.
     """
-    text = raw.strip()
+    if isinstance(raw, (dict, list)):
+        return raw
+
+    text = str(raw or "").strip()
  
     # Stage 1: strip markdown code fences before attempting to parse.
     if text.startswith("```"):

@@ -122,11 +122,18 @@ from unittest.mock import AsyncMock, patch
 
 from backend.app.schemas.screening import ScreeningRequest
 from backend.app.services.exa_service import (
+    build_adverse_hard_case_queries,
     build_adverse_media_queries,
     build_name_variants,
+    build_pep_hard_case_queries,
     build_pep_queries,
     search_adverse_media,
     search_pep,
+)
+from backend.app.services.confidence_service import build_confidence_summary
+from backend.app.services.identity_rerank_service import (
+    rerank_adverse_identity_matches,
+    rerank_pep_identity_matches,
 )
 from backend.app.services.llm_service import _compact_adverse_results, _compact_pep_results
 from backend.app.services.normalization_service import (
@@ -136,9 +143,17 @@ from backend.app.services.normalization_service import (
     _extract_positions_from_reasons,
     normalize_adverse_profile,
     normalize_pep_profile,
+    rank_adverse_results,
     rank_pep_results,
 )
-from backend.app.services.screening_service import _variant_needs_separate_search, run_full_screening
+from backend.app.services.risk_engine import build_aggregate_risk
+from backend.app.services.screening_service import (
+    _recover_adverse_from_pep_evidence,
+    _should_run_hard_case_fallback,
+    _should_run_ambiguity_fallback,
+    _variant_needs_separate_search,
+    run_full_screening,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +516,77 @@ def test_associated_person_is_marked_as_pep_association_not_direct_pep():
     assert normalized["is_pep"] is False
     assert normalized["pep_association"] is True
     assert "Seyi Makinde" in normalized["basis_for_pep_association"]
+
+
+def test_sibling_of_pep_can_be_inferred_from_evidence_and_marked_deceased():
+    """Explicit sibling evidence should produce PEP association and deceased status."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu remembered",
+            text=(
+                "Christopher Inalegwu, brother of Senator Matthew Inalegwu, passed away on 12 March 2024. "
+                "Family members paid tribute to Christopher Inalegwu at the funeral."
+            ),
+            url="https://example.ng/christopher-inalegwu-obituary",
+            published_date="2024-03-15",
+        ),
+        StubResult(
+            title="Senator Matthew Inalegwu",
+            text="Senator Matthew Inalegwu addressed supporters in Benue State.",
+            url="https://example.ng/matthew-inalegwu",
+            published_date="2024-03-10",
+        ),
+    ]
+    profile = {
+        "name": "Christopher Inalegwu",
+        "is_pep": False,
+        "pep_level": "Not Applicable",
+        "current_positions": [],
+        "previous_positions": [],
+        "titles": [],
+        "relatives": [],
+        "associates": [],
+        "alive_or_deceased": {"status": "Alive", "date_of_death": ""},
+        "reason": ["No clear evidence of a PEP match found in the search results"],
+    }
+
+    normalized = normalize_pep_profile(profile, "Christopher Inalegwu", ranked_results, "NG")
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is True
+    assert normalized["basis_for_pep_association"].startswith("brother of Matthew Inalegwu")
+    assert normalized["alive_or_deceased"]["status"] == "Deceased"
+    assert normalized["alive_or_deceased"]["date_of_death"] == "2024-03-12"
+
+
+def test_relationship_patterns_support_title_before_relative_name():
+    """Family association extraction should handle office descriptors before the relative's name."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu: Commissioner's Brother Shot Dead",
+            text=(
+                "Christopher Inalegwu, elder brother of the state's commissioner of information, Michael Inalegwu, "
+                "passed away after an attack."
+            ),
+            url="https://example.ng/christopher-inalegwu",
+            published_date="2024-02-01",
+        ),
+    ]
+    profile = {
+        "name": "Christopher Inalegwu",
+        "is_pep": False,
+        "pep_level": "Not Applicable",
+        "current_positions": [],
+        "previous_positions": [],
+        "titles": [],
+        "relatives": [],
+        "associates": [],
+        "reason": ["No clear evidence of a PEP match found in the search results"],
+    }
+
+    normalized = normalize_pep_profile(profile, "Christopher Inalegwu", ranked_results, "NG")
+    assert normalized["pep_association"] is True
+    assert "Michael Inalegwu" in normalized["basis_for_pep_association"]
+    assert normalized["organisation_or_party"] == ""
 
 
 def test_association_validation_rejects_generic_entities_and_non_pep_relatives():
@@ -1476,6 +1562,37 @@ def test_negative_titles_are_not_treated_as_notable_achievements():
     assert normalized["additional_information"]["notable_achievements"] == []
 
 
+def test_notable_achievements_require_subject_identity_support():
+    """Unrelated high-ranking titles should not leak into achievements for a different person."""
+    ranked_results = [
+        StubResult(
+            title="The Honourable Minister – Federal Ministry of Labour and Employment",
+            text="Sen. Dr. Chris Nwabueze Ngige serves as minister in the federal ministry.",
+            url="https://labour.gov.ng/the-honourable-minister/",
+            published_date="2026-01-05",
+        ),
+        StubResult(
+            title="Christopher Inalegwu Audu",
+            text="Engineering profile for Christopher Inalegwu Audu in Lagos State.",
+            url="https://linkedin.com/in/engr-christopher-inalegwu-audu-37548a144",
+            published_date="2026-01-04",
+        ),
+    ]
+
+    normalized = normalize_pep_profile({
+        "name": "Christopher Inalegwu",
+        "is_pep": False,
+        "pep_level": "Not Applicable",
+        "current_positions": [],
+        "previous_positions": [],
+        "titles": [],
+        "reason": ["No clear evidence of a PEP match found in the search results"],
+    }, "Christopher Inalegwu", ranked_results, "NG")
+    assert normalized["additional_information"]["notable_achievements"] == []
+    assert normalized["links"] == []
+    assert normalized["additional_information"]["linkedin_profile"] == {}
+
+
 # ---------------------------------------------------------------------------
 # PEP normalisation — explicit relationship overrides
 # ---------------------------------------------------------------------------
@@ -1628,6 +1745,191 @@ def test_age_can_be_computed_from_year_only_birth_date():
     }, "Bola Tinubu", [], "NG")
     assert normalized["age"]["value"] == "74"
     assert normalized["age"]["confidence"] == "Low"
+
+
+# ---------------------------------------------------------------------------
+# Confidence scoring
+# ---------------------------------------------------------------------------
+
+def test_confidence_summary_scores_direct_pep_with_trusted_support_high():
+    """Direct PEPs backed by multiple identity-supported trusted sources should score high."""
+    ranked_pep_results = [
+        StubResult(
+            title="President Bola Ahmed Tinubu",
+            text="Bola Ahmed Tinubu is the President of the Federal Republic of Nigeria.",
+            url="https://statehouse.gov.ng/team/bola-ahmed-tinubu/",
+            published_date="2026-04-14",
+        ),
+        StubResult(
+            title="BOLA TINUBU: Former senator, ex-governor, political icon, now President of Nigeria",
+            text="Bola Ahmed Tinubu served as governor and senator before becoming president.",
+            url="https://parliamentreports.com/bola-tinubu-former-senator-ex-governor-political-icon-now-president-of-nigeria/",
+            published_date="2024-04-04",
+        ),
+    ]
+    pep_profile = {
+        "is_pep": True,
+        "pep_association": False,
+        "current_positions": ["President of the Federal Republic of Nigeria"],
+        "previous_positions": ["Senator", "Governor"],
+    }
+    adverse_profile = {"total": 0, "status": "No Significant Adverse Media"}
+
+    confidence, diagnostics = build_confidence_summary(
+        query="Bola Ahmed Tinubu",
+        pep_profile=pep_profile,
+        adverse_profile=adverse_profile,
+        ranked_pep_results=ranked_pep_results,
+        ranked_adverse_results=[],
+        pep_search_payload={"thin_footprint": False},
+        adverse_search_payload={"thin_footprint": False},
+    )
+
+    assert confidence["identity_confidence"] == "High"
+    assert confidence["evidence_strength"] == "High"
+    assert confidence["overall_confidence"] == "High"
+    assert diagnostics["identity_supported_pep_result_count"] >= 2
+    assert diagnostics["trusted_pep_source_count"] >= 1
+
+
+def test_confidence_summary_marks_thin_non_pep_case_low():
+    """Thin-footprint non-PEP cases should surface low confidence and ambiguity."""
+    pep_profile = {
+        "is_pep": False,
+        "pep_association": False,
+        "current_positions": [],
+        "previous_positions": [],
+    }
+    adverse_profile = {"total": 0, "status": "No Significant Adverse Media"}
+
+    confidence, diagnostics = build_confidence_summary(
+        query="Nobody Example",
+        pep_profile=pep_profile,
+        adverse_profile=adverse_profile,
+        ranked_pep_results=[],
+        ranked_adverse_results=[],
+        pep_search_payload={"thin_footprint": True},
+        adverse_search_payload={"thin_footprint": True},
+    )
+
+    assert confidence["overall_confidence"] == "Low"
+    assert diagnostics["thin_footprint"] is True
+    assert diagnostics["identity_ambiguous"] is True
+
+
+def test_aggregate_risk_scores_direct_pep_with_high_risk_adverse_as_high():
+    """Direct PEP plus strong adverse media should produce a high aggregate band."""
+    aggregate = build_aggregate_risk(
+        pep_profile={
+            "is_pep": True,
+            "pep_association": False,
+            "pep_level": "High Risk (Level 1)",
+        },
+        adverse_profile={
+            "status": "Potential High Risk",
+            "weighted_score": 100,
+            "total": 1,
+        },
+        confidence={"overall_confidence": "High"},
+    )
+
+    assert aggregate["risk_band"] == "High"
+    assert aggregate["risk_score"] >= 75
+    assert "Direct PEP match" in aggregate["risk_explanation"]
+
+
+def test_aggregate_risk_scores_thin_clean_non_pep_as_low():
+    """Thin-footprint clean cases should stay low aggregate risk."""
+    aggregate = build_aggregate_risk(
+        pep_profile={
+            "is_pep": False,
+            "pep_association": False,
+            "pep_level": "Not Applicable",
+        },
+        adverse_profile={
+            "status": "No Significant Adverse Media",
+            "weighted_score": 0,
+            "total": 0,
+        },
+        confidence={"overall_confidence": "Low"},
+    )
+
+    assert aggregate["risk_band"] == "Low"
+    assert aggregate["risk_score"] < 45
+
+
+# ---------------------------------------------------------------------------
+# Identity reranking
+# ---------------------------------------------------------------------------
+
+def test_identity_reranker_filters_noise_when_strong_subject_match_exists():
+    """When one result strongly matches the subject, unrelated same-domain noise should be filtered out."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu: Commissioner's Brother Shot Dead",
+            text="Christopher Inalegwu, elder brother of Michael Inalegwu, was shot dead in Benue.",
+            url="https://www.legit.ng/nigeria/1454115-breaking-benue-commissioners-brother-shot-dead-farm/",
+            published_date="2022-02-01",
+        ),
+        StubResult(
+            title="The Honourable Minister – Federal Ministry of Labour and Employment",
+            text="Sen. Dr. Chris Nwabueze Ngige served as minister of labour.",
+            url="https://labour.gov.ng/the-honourable-minister/",
+            published_date="2026-02-24",
+        ),
+    ]
+
+    kept, metadata = rerank_pep_identity_matches("Christopher Inalegwu", ranked_results, "NG")
+    assert len(kept) == 1
+    assert kept[0].url == "https://www.legit.ng/nigeria/1454115-breaking-benue-commissioners-brother-shot-dead-farm/"
+    assert metadata["mode"] == "filtered"
+    assert metadata["strong_match_count"] >= 1
+
+
+def test_identity_reranker_passes_through_when_identity_is_thin():
+    """Sparse or weak identity evidence should not be aggressively filtered."""
+    ranked_results = [
+        StubResult(
+            title="Public Service Profile",
+            text="A community profile mentioning nobody clearly.",
+            url="https://example.com/profile",
+            published_date="2025-01-01",
+        ),
+        StubResult(
+            title="Another civic mention",
+            text="General public administration write-up.",
+            url="https://example.com/second",
+            published_date="2025-01-02",
+        ),
+    ]
+
+    kept, metadata = rerank_pep_identity_matches("Nobody Example", ranked_results, "NG")
+    assert len(kept) == 2
+    assert metadata["mode"] == "passthrough"
+
+
+def test_adverse_identity_reranker_prefers_named_subject_hit():
+    """Adverse reranking should keep the clearly named adverse hit when one exists."""
+    ranked_results = [
+        {
+            "title": "Police Dismiss ASP Nuhu Usman Over Extrajudicial Killing",
+            "text": "ASP Nuhu Usman was dismissed over the extrajudicial killing of a civilian.",
+            "url": "https://www.thisdaylive.com/2026/04/29/police-dismiss-asp-nuhu-usman-others-over-extrajudicial-killing-of-mene-ogidi/",
+            "highlights": [],
+            "score": 60,
+        },
+        {
+            "title": "Corruption investigation widens",
+            "text": "A broad anti-corruption roundup with no mention of the screened subject.",
+            "url": "https://example.com/noise",
+            "highlights": [],
+            "score": 65,
+        },
+    ]
+
+    kept, metadata = rerank_adverse_identity_matches("Usman Nuhu", ranked_results, "NG")
+    assert kept[0]["url"] == "https://www.thisdaylive.com/2026/04/29/police-dismiss-asp-nuhu-usman-others-over-extrajudicial-killing-of-mene-ogidi/"
+    assert metadata["strong_match_count"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -1848,6 +2150,14 @@ def test_build_pep_queries_include_exact_phrase_variant():
     assert '"Matthew Inalegwu" government official biography' in queries
 
 
+def test_build_pep_queries_expand_country_codes_to_search_friendly_names():
+    """ISO country codes should be expanded before they are embedded in search queries."""
+    queries = build_pep_queries("Christopher Inalegwu", "NG")
+    joined = " | ".join(queries)
+    assert "Christopher Inalegwu Nigeria government official biography" in joined
+    assert "Christopher Inalegwu NG government official biography" not in joined
+
+
 def test_build_adverse_queries_include_common_alias_for_three_part_name():
     """Adverse queries include the compact 'Bola Tinubu' alias for the full three-part name."""
     queries = build_adverse_media_queries("Bola Ahmed Tinubu", "NG")
@@ -1874,6 +2184,24 @@ def test_queries_cover_police_commander_and_police_abuse_language():
     assert "police commander area commander tactical commander" in pep_joined
     assert "police brutality extrajudicial killing civilian" in adverse_joined
     assert "nuhu usman police brutality extrajudicial killing civilian" in adverse_joined
+
+
+def test_build_pep_queries_include_obituary_and_sibling_recall():
+    """Sparse names should probe obituary and sibling-of-PEP evidence in the broader recall tier."""
+    queries = build_pep_queries("Christopher Inalegwu", "NG")
+    joined = " | ".join(queries).lower()
+    assert '"christopher inalegwu" obituary' in joined
+    assert '"christopher inalegwu" brother of governor commissioner senator minister politician' in joined
+
+
+def test_hard_case_query_builders_stay_small_and_semantic():
+    """Hard-case query packs should stay tiny and use natural-language ambiguity recovery phrasing."""
+    pep_queries = build_pep_hard_case_queries("Christopher Inalegwu", "NG")
+    adverse_queries = build_adverse_hard_case_queries("Usman Nuhu", "NG")
+    assert len(pep_queries) <= 3
+    assert len(adverse_queries) <= 3
+    assert any("current or former government office biography" in query.lower() for query in pep_queries)
+    assert any("accused investigated arrested dismissed sanctioned wrongdoing" in query.lower() for query in adverse_queries)
 
 
 # ---------------------------------------------------------------------------
@@ -1973,6 +2301,84 @@ def test_variant_still_triggers_extra_search_when_base_queries_never_cover_it():
         "Bola Ahmed Tinubu NG politician minister senator",
     ]
     assert _variant_needs_separate_search("Bola Tinubu", used_queries) is True
+
+
+def test_ambiguity_fallback_triggers_when_rerank_leaves_only_one_pep_match():
+    """Post-rerank fallback should trigger when raw search volume was mostly wrong-person noise."""
+    pep_result = {
+        "results": [1, 2, 3, 4],
+        "thin_footprint": False,
+    }
+    adverse_result = {
+        "results": [1, 2],
+        "thin_footprint": False,
+    }
+    pep_rerank = {
+        "kept_count": 1,
+        "filtered_out_count": 3,
+        "strong_match_count": 1,
+    }
+    adverse_rerank = {
+        "kept_count": 2,
+        "filtered_out_count": 0,
+        "strong_match_count": 1,
+    }
+
+    assert _should_run_ambiguity_fallback(pep_result, adverse_result, pep_rerank, adverse_rerank) is True
+
+
+def test_ambiguity_fallback_stays_off_when_rerank_keeps_enough_signal():
+    """Well-supported identity matches should not pay for the extra retrieval pass."""
+    pep_result = {
+        "results": [1, 2, 3, 4],
+        "thin_footprint": False,
+    }
+    adverse_result = {
+        "results": [1, 2],
+        "thin_footprint": False,
+    }
+    pep_rerank = {
+        "kept_count": 3,
+        "filtered_out_count": 1,
+        "strong_match_count": 2,
+    }
+    adverse_rerank = {
+        "kept_count": 1,
+        "filtered_out_count": 0,
+        "strong_match_count": 1,
+    }
+
+    assert _should_run_ambiguity_fallback(pep_result, adverse_result, pep_rerank, adverse_rerank) is False
+
+
+def test_hard_case_fallback_only_triggers_for_more_severe_post_rerank_ambiguity():
+    """The semantic-style fallback should stay behind a stricter gate than the ambiguity fallback."""
+    pep_result = {
+        "results": [1, 2, 3, 4],
+        "thin_footprint": False,
+    }
+    adverse_result = {
+        "results": [1, 2],
+        "thin_footprint": False,
+    }
+    mild_pep_rerank = {
+        "kept_count": 1,
+        "filtered_out_count": 3,
+        "strong_match_count": 1,
+    }
+    severe_pep_rerank = {
+        "kept_count": 1,
+        "filtered_out_count": 4,
+        "strong_match_count": 0,
+    }
+    steady_adverse_rerank = {
+        "kept_count": 2,
+        "filtered_out_count": 0,
+        "strong_match_count": 1,
+    }
+
+    assert _should_run_hard_case_fallback(pep_result, adverse_result, mild_pep_rerank, steady_adverse_rerank) is False
+    assert _should_run_hard_case_fallback(pep_result, adverse_result, severe_pep_rerank, steady_adverse_rerank) is True
 
 
 # ---------------------------------------------------------------------------
@@ -2107,6 +2513,338 @@ def test_run_full_screening_skips_llm_calls_when_both_retrievals_are_empty():
             result = await run_full_screening("Nobody Example", "NG")
         assert result["pep"]["is_pep"] is False
         assert result["adverse_media"]["status"] == "No Significant Adverse Media"
+        assert result["confidence"]["overall_confidence"] == "Low"
+        assert result["diagnostics"]["thin_footprint"] is True
+
+    asyncio.run(_exercise())
+
+
+def test_run_full_screening_does_not_fail_when_audit_logging_errors():
+    """Audit logging failures should be reported in diagnostics, not as a request failure."""
+    async def _exercise():
+        with patch("backend.app.services.screening_service._validate_runtime_configuration"), \
+             patch("backend.app.services.screening_service.search_pep", new=AsyncMock(return_value={
+                 "query_variants_used": [],
+                 "results": [],
+                 "result_count": 0,
+                 "thin_footprint": True,
+                 "errors": [],
+             })), \
+             patch("backend.app.services.screening_service.search_adverse_media", new=AsyncMock(return_value={
+                 "query_variants_used": [],
+                 "results": [],
+                 "result_count": 0,
+                 "thin_footprint": True,
+                 "errors": [],
+             })), \
+             patch("backend.app.services.screening_service.log_screening_event", new=AsyncMock(side_effect=RuntimeError("db offline"))):
+            result = await run_full_screening("Nobody Example", "NG")
+        assert result["diagnostics"]["audit_log_error"] == "db offline"
+        assert result["pep"]["is_pep"] is False
+
+    asyncio.run(_exercise())
+
+
+def test_run_full_screening_strips_internal_classifier_fields_from_response():
+    """The final API contract must not expose internal classifier helper fields."""
+    async def _exercise():
+        with patch("backend.app.services.screening_service._validate_runtime_configuration"), \
+             patch("backend.app.services.screening_service.search_pep", new=AsyncMock(return_value={
+                 "query_variants_used": [],
+                 "results": [],
+                 "result_count": 0,
+                 "thin_footprint": True,
+                 "errors": [],
+             })), \
+             patch("backend.app.services.screening_service.search_adverse_media", new=AsyncMock(return_value={
+                 "query_variants_used": [],
+                 "results": [],
+                 "result_count": 0,
+                 "thin_footprint": True,
+                 "errors": [],
+             })), \
+             patch("backend.app.services.screening_service.analyse_pep", return_value={
+                 "_classified": True,
+                 "_classifier_category": "family_rca",
+                 "name": "Feyi Makinde",
+                 "is_pep": False,
+                 "pep_level": "High Risk (Level 2)",
+                 "pep_association": True,
+                 "basis_for_pep_association": "child of Seyi Makinde, Governor of Oyo State",
+                 "current_positions": [],
+                 "previous_positions": [],
+                 "reason": ["Feyi Makinde is the child of Seyi Makinde, Governor of Oyo State."],
+                 "country": "NG",
+             }), \
+             patch("backend.app.services.screening_service.log_screening_event", new=AsyncMock()):
+            result = await run_full_screening("Feyi Makinde", "NG")
+        assert "_classified" not in result["pep"]
+        assert "_classifier_category" not in result["pep"]
+
+    asyncio.run(_exercise())
+
+
+def test_run_full_screening_triggers_ambiguity_fallback_only_when_rerank_is_effectively_thin():
+    """A noisy base PEP retrieval can trigger one small fallback pass after reranking strips the noise away."""
+    base_pep = {
+        "query_variants_used": ['"Bola Tinubu" government official biography'],
+        "results": [
+            StubResult(
+                title="Bola Ahmed Tinubu biography",
+                text="Bola Ahmed Tinubu is President of Nigeria.",
+                url="https://statehouse.gov.ng/team/bola-ahmed-tinubu/",
+                published_date="2026-01-01",
+            ),
+            StubResult(
+                title="Tinubu climate aide",
+                text="Special Assistant to President Bola Tinubu on climate matters.",
+                url="https://linkedin.com/in/tinubu-aide-1",
+                published_date="2026-01-02",
+            ),
+            StubResult(
+                title="Tinubu community aide",
+                text="Senior Special Assistant to President Bola Ahmed Tinubu on community engagement.",
+                url="https://linkedin.com/in/tinubu-aide-2",
+                published_date="2026-01-03",
+            ),
+            StubResult(
+                title="Tinubu party volunteer",
+                text="Volunteer supporting President Bola Tinubu.",
+                url="https://linkedin.com/in/tinubu-aide-3",
+                published_date="2026-01-04",
+            ),
+        ],
+        "result_count": 4,
+        "thin_footprint": False,
+        "errors": [],
+    }
+    fallback_pep = {
+        "query_variants_used": ['"Bola Ahmed Tinubu" government official biography'],
+        "results": [
+            StubResult(
+                title="The President of the Federal Republic of Nigeria",
+                text="Bola Ahmed Tinubu currently serves as President of the Federal Republic of Nigeria.",
+                url="https://nigeria.gov.ng/the-president",
+                published_date="2026-01-05",
+            )
+        ],
+        "result_count": 1,
+        "thin_footprint": True,
+        "errors": [],
+    }
+    base_adverse = {
+        "query_variants_used": ["Bola Tinubu fraud corruption charges"],
+        "results": [
+            {
+                "title": "Bola Tinubu profile background",
+                "headline": "Bola Tinubu profile background",
+                "text": "Bola Tinubu remains in office in Nigeria.",
+                "excerpt": "Bola Tinubu remains in office in Nigeria.",
+                "url": "https://example.com/profile-1",
+                "source": "https://example.com/profile-1",
+                "highlights": [],
+                "score": 10,
+                "published_date": "2026-01-03",
+                "is_credible_source": False,
+            },
+            {
+                "title": "Tinubu administration update",
+                "headline": "Tinubu administration update",
+                "text": "Government update mentioning Bola Tinubu.",
+                "excerpt": "Government update mentioning Bola Tinubu.",
+                "url": "https://example.com/profile-2",
+                "source": "https://example.com/profile-2",
+                "highlights": [],
+                "score": 12,
+                "published_date": "2026-01-04",
+                "is_credible_source": False,
+            },
+        ],
+        "result_count": 2,
+        "thin_footprint": False,
+        "errors": [],
+    }
+
+    async def _exercise():
+        with patch("backend.app.services.screening_service._validate_runtime_configuration"), \
+             patch("backend.app.services.screening_service.search_pep", new=AsyncMock(side_effect=[base_pep, fallback_pep])) as mocked_search_pep, \
+             patch("backend.app.services.screening_service.search_adverse_media", new=AsyncMock(return_value=base_adverse)), \
+             patch(
+                 "backend.app.services.screening_service.rerank_pep_identity_matches",
+                 side_effect=[
+                     (
+                         [base_pep["results"][0]],
+                         {"mode": "filtered", "kept_count": 1, "filtered_out_count": 3, "strong_match_count": 1, "moderate_match_count": 0},
+                     ),
+                     (
+                         [base_pep["results"][0], fallback_pep["results"][0]],
+                         {"mode": "filtered", "kept_count": 2, "filtered_out_count": 3, "strong_match_count": 2, "moderate_match_count": 0},
+                     ),
+                 ],
+             ), \
+             patch(
+                 "backend.app.services.screening_service.rerank_adverse_identity_matches",
+                 return_value=(
+                     base_adverse["results"],
+                     {"mode": "passthrough", "kept_count": 2, "filtered_out_count": 0, "strong_match_count": 1, "moderate_match_count": 1},
+                 ),
+             ), \
+             patch("backend.app.services.screening_service.analyse_pep", return_value={
+                 "name": "Bola Ahmed Tinubu",
+                 "is_pep": True,
+                 "pep_level": "High Risk (Level 1)",
+                 "current_positions": ["President of the Federal Republic of Nigeria"],
+                 "previous_positions": [],
+                 "titles": [],
+                 "reason": ["President of the Federal Republic of Nigeria"],
+             }), \
+             patch("backend.app.services.screening_service.analyse_adverse_media", return_value={
+                 "query": "Bola Tinubu",
+                 "total": 0,
+                 "media": [],
+                 "weighted_score": 0,
+                 "reason": "",
+                 "status": "No Significant Adverse Media",
+             }), \
+             patch("backend.app.services.screening_service.log_screening_event", new=AsyncMock()):
+            result = await run_full_screening("Bola Tinubu", "NG")
+
+        assert mocked_search_pep.await_count == 2
+        assert result["diagnostics"]["retrieval_fallback"]["triggered"] is True
+        assert result["diagnostics"]["retrieval_fallback"]["pep_requested"] == 1
+        assert "pep_effectively_thin_after_rerank" in result["diagnostics"]["retrieval_fallback"]["reason"]
+
+    asyncio.run(_exercise())
+
+
+def test_run_full_screening_triggers_hard_case_fallback_only_for_severe_remaining_ambiguity():
+    """After cheaper passes, severe post-rerank ambiguity can trigger the tiny semantic-style retrieval fallback."""
+    base_pep = {
+        "query_variants_used": ['"Christopher Inalegwu" government official biography'],
+        "results": [
+            StubResult(
+                title="Public service mention",
+                text="Christopher Inalegwu was mentioned in a civic roundup.",
+                url="https://example.com/noise-1",
+                published_date="2026-01-01",
+            ),
+            StubResult(
+                title="Another roundup",
+                text="A roundup mentioning Inalegwu without a clear role.",
+                url="https://example.com/noise-2",
+                published_date="2026-01-02",
+            ),
+            StubResult(
+                title="Profile page",
+                text="Brief Christopher Inalegwu profile with no public office evidence.",
+                url="https://example.com/noise-3",
+                published_date="2026-01-03",
+            ),
+            StubResult(
+                title="Directory listing",
+                text="Directory listing for Christopher Inalegwu.",
+                url="https://example.com/noise-4",
+                published_date="2026-01-04",
+            ),
+        ],
+        "result_count": 4,
+        "thin_footprint": False,
+        "errors": [],
+    }
+    base_adverse = {
+        "query_variants_used": ["Christopher Inalegwu fraud corruption charges"],
+        "results": [],
+        "result_count": 0,
+        "thin_footprint": True,
+        "errors": [],
+    }
+    hard_case_pep = {
+        "query_variants_used": ['"Christopher Inalegwu" Nigeria brother sister son daughter spouse associate of politician government official obituary'],
+        "results": [
+            StubResult(
+                title="Christopher Inalegwu: Commissioner's Brother Shot Dead",
+                text="Christopher Inalegwu, elder brother of Michael Inalegwu, was shot dead in Benue.",
+                url="https://www.legit.ng/nigeria/1454115-breaking-benue-commissioners-brother-shot-dead-farm/",
+                published_date="2022-02-01",
+            )
+        ],
+        "result_count": 1,
+        "thin_footprint": True,
+        "errors": [],
+    }
+    hard_case_adverse = {
+        "query_variants_used": ['"Christopher Inalegwu" Nigeria accused investigated arrested dismissed sanctioned wrongdoing'],
+        "results": [],
+        "result_count": 0,
+        "thin_footprint": True,
+        "errors": [],
+    }
+
+    async def _exercise():
+        with patch("backend.app.services.screening_service._validate_runtime_configuration"), \
+             patch("backend.app.services.screening_service.search_pep", new=AsyncMock(return_value=base_pep)), \
+             patch("backend.app.services.screening_service.search_adverse_media", new=AsyncMock(return_value=base_adverse)), \
+             patch("backend.app.services.screening_service.search_pep_hard_case", new=AsyncMock(return_value=hard_case_pep)) as mocked_hard_pep, \
+             patch("backend.app.services.screening_service.search_adverse_hard_case", new=AsyncMock(return_value=hard_case_adverse)) as mocked_hard_adverse, \
+             patch(
+                 "backend.app.services.screening_service.rerank_pep_identity_matches",
+                 side_effect=[
+                     (
+                         [base_pep["results"][0]],
+                         {"mode": "filtered", "kept_count": 1, "filtered_out_count": 4, "strong_match_count": 0, "moderate_match_count": 1},
+                     ),
+                     (
+                         [base_pep["results"][0]],
+                         {"mode": "filtered", "kept_count": 1, "filtered_out_count": 4, "strong_match_count": 0, "moderate_match_count": 1},
+                     ),
+                     (
+                         [hard_case_pep["results"][0], base_pep["results"][0]],
+                         {"mode": "filtered", "kept_count": 2, "filtered_out_count": 4, "strong_match_count": 1, "moderate_match_count": 1},
+                     ),
+                 ],
+             ), \
+             patch(
+                 "backend.app.services.screening_service.rerank_adverse_identity_matches",
+                 side_effect=[
+                     (
+                         [],
+                         {"mode": "empty", "kept_count": 0, "filtered_out_count": 0, "strong_match_count": 0, "moderate_match_count": 0},
+                     ),
+                     (
+                         [],
+                         {"mode": "empty", "kept_count": 0, "filtered_out_count": 0, "strong_match_count": 0, "moderate_match_count": 0},
+                     ),
+                     (
+                         [],
+                         {"mode": "empty", "kept_count": 0, "filtered_out_count": 0, "strong_match_count": 0, "moderate_match_count": 0},
+                     ),
+                 ],
+             ), \
+             patch("backend.app.services.screening_service.analyse_pep", return_value={
+                 "name": "Christopher Inalegwu",
+                 "is_pep": False,
+                 "pep_level": "Not Applicable",
+                 "current_positions": [],
+                 "previous_positions": [],
+                 "titles": [],
+                 "reason": ["No clear evidence of a PEP match found in the search results"],
+             }), \
+             patch("backend.app.services.screening_service.analyse_adverse_media", return_value={
+                 "query": "Christopher Inalegwu",
+                 "total": 0,
+                 "media": [],
+                 "weighted_score": 0,
+                 "reason": "",
+                 "status": "No Significant Adverse Media",
+             }), \
+             patch("backend.app.services.screening_service.log_screening_event", new=AsyncMock()):
+            result = await run_full_screening("Christopher Inalegwu", "NG")
+
+        assert mocked_hard_pep.await_count == 1
+        assert mocked_hard_adverse.await_count == 0
+        assert result["diagnostics"]["hard_case_retrieval"]["triggered"] is True
+        assert "pep_hard_case_ambiguity" in result["diagnostics"]["hard_case_retrieval"]["reason"]
+        assert "adverse_hard_case_ambiguity" not in result["diagnostics"]["hard_case_retrieval"]["reason"]
 
     asyncio.run(_exercise())
 
@@ -2143,3 +2881,1244 @@ def test_reversed_two_token_police_command_with_parenthetical_alias_normalizes_c
         "FCT Police appoint CSP Nuhu Usman as VCRU Commander",
     )
     assert positions == ["Police Commander of The Violent Crime Response Unit"]
+
+
+def test_bola_mourning_pages_do_not_mark_subject_deceased_or_keep_unrelated_linkedin():
+    """Condolence pages should not flip the mourner to deceased or attach unrelated assistant profiles."""
+    ranked_results = [
+        StubResult(
+            title="President Tinubu Mourns Ebun Oyagbola",
+            text=(
+                "President Bola Ahmed Tinubu mourns former minister Ebun Oyagbola and sends condolences "
+                "to her family."
+            ),
+            url="https://statehouse.gov.ng/press-releases/president-tinubu-mourns-ebun-oyagbola/",
+            published_date="2025-10-25",
+        ),
+        StubResult(
+            title="Yussuf Olatunji Kelani | Special Assistant to President Bola Ahmed Tinubu on Climate Change Matters",
+            text="Special Assistant to President Bola Ahmed Tinubu on climate change matters.",
+            url="https://linkedin.com/in/yussuf-olatunji-kelani-121aa5119",
+            published_date="2025-10-24",
+        ),
+    ]
+
+    normalized = normalize_pep_profile({
+        "name": "Bola Ahmed Tinubu",
+        "is_pep": True,
+        "pep_level": "High Risk (Level 1)",
+        "current_positions": [],
+        "previous_positions": ["Senator", "Governor"],
+        "titles": ["President"],
+        "reason": [
+            "Bola Ahmed Tinubu personally holds or held public office: President.",
+            "Bola Ahmed Tinubu is a known associate of Shettima, .",
+        ],
+        "alive_or_deceased": {"status": "Alive", "date_of_death": ""},
+    }, "Bola Ahmed Tinubu", ranked_results, "NG")
+
+    assert normalized["alive_or_deceased"]["status"] == "Alive"
+    assert normalized["current_positions"] == ["President of the Federal Republic of Nigeria"]
+    assert not normalized["additional_information"]["linkedin_profile"]
+    assert all("associate of" not in reason.lower() for reason in normalized["reason"])
+
+
+def test_christopher_relationship_and_deceased_status_can_be_recovered_from_obituary_style_page():
+    """A sibling-of-PEP obituary page should produce association and deceased status."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu: Commissioner's Brother Shot Dead",
+            text=(
+                "Christopher Inalegwu, elder brother of the state's commissioner of information, "
+                "Michael Inalegwu, was shot dead in Benue on 24 February 2026."
+            ),
+            url="https://news.example.com/christopher-inalegwu-shot-dead",
+            published_date="2026-02-24",
+        ),
+    ]
+
+    normalized = normalize_pep_profile({
+        "name": "Christopher Inalegwu",
+        "is_pep": False,
+        "pep_level": "Not Applicable",
+        "current_positions": [],
+        "previous_positions": [],
+        "titles": [],
+        "reason": ["No clear evidence of a PEP match found in the search results"],
+    }, "Christopher Inalegwu", ranked_results, "NG")
+
+    assert normalized["pep_association"] is True
+    assert "Michael Inalegwu" in normalized["basis_for_pep_association"]
+    assert normalized["alive_or_deceased"]["status"] == "Deceased"
+    assert normalized["links"] == ["https://news.example.com/christopher-inalegwu-shot-dead"]
+
+
+def test_adverse_candidates_can_be_recovered_from_pep_evidence_when_dedicated_adverse_lane_is_empty():
+    """Clearly adverse PEP-side evidence can seed the adverse normalizer when adverse retrieval misses."""
+    ranked_pep_results = [
+        StubResult(
+            title="Police Dismiss ASP Nuhu Usman, Others Over Extrajudicial Killing of Mene Ogidi",
+            text=(
+                "The Nigeria Police Force has ordered the immediate dismissal of ASP Nuhu Usman "
+                "and other officers implicated in the extrajudicial killing of an unarmed civilian."
+            ),
+            url="https://www.thisdaylive.com/2026/04/29/police-dismiss-asp-nuhu-usman-others-over-extrajudicial-killing-of-mene-ogidi/",
+            published_date="2026-04-29",
+        ),
+    ]
+
+    recovered = _recover_adverse_from_pep_evidence("Usman Nuhu", ranked_pep_results, "NG")
+    ranked_adverse = rank_adverse_results("Usman Nuhu", recovered, "NG")
+    normalized = normalize_adverse_profile(
+        {"query": "Usman Nuhu", "media": [], "weighted_score": 0, "reason": "", "status": "No Significant Adverse Media"},
+        "Usman Nuhu",
+        ranked_adverse,
+        "NG",
+    )
+
+    assert ranked_adverse
+    assert normalized["status"] == "Potential High Risk"
+    assert normalized["total"] >= 1
+    assert "extrajudicial killing" in normalized["media"][0]["headline"].lower()
+
+
+def test_profile_page_with_extra_third_name_token_does_not_pollute_christopher_identity():
+    """A LinkedIn profile for 'Christopher Inalegwu Audu' should not be treated as the screened Christopher."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu Audu",
+            text="Engineering profile for Christopher Inalegwu Audu in Lagos State.",
+            url="https://linkedin.com/in/engr-christopher-inalegwu-audu-37548a144",
+            published_date="2026-01-04",
+        ),
+    ]
+    normalized = normalize_pep_profile({
+        "name": "Christopher Inalegwu",
+        "middle_name": "Inalegwu Audu",
+        "other_names": ["Engr. Christopher Inalegwu Audu"],
+        "is_pep": False,
+        "pep_level": "Not Applicable",
+        "current_positions": [],
+        "previous_positions": [],
+        "titles": [],
+        "reason": ["No clear evidence of a PEP match found in the search results"],
+    }, "Christopher Inalegwu", ranked_results, "NG")
+
+    assert normalized["middle_name"] == ""
+    assert normalized["other_names"] == []
+    assert normalized["links"] == []
+    assert normalized["additional_information"]["linkedin_profile"] == {}
+
+
+def test_nuhu_admin_finance_profile_does_not_survive_as_title_or_education():
+    """A profile for a longer-name Nuhu variant should not create admin-finance titles or education."""
+    ranked_results = [
+        StubResult(
+            title="Admin and Finance",
+            text=(
+                "Nuhu Usman Reme serves as Director Admin and Finance. He attended Government Science Secondary School "
+                "and Ahmadu Bello University."
+            ),
+            url="https://www.gmchma.gm.gov.ng/profiles/admin-and-finance",
+            published_date="2026-02-01",
+        ),
+        StubResult(
+            title="FCT CP appoints CSP Nuhu Usman as VCRU Commander",
+            text="The Commissioner of Police appointed CSP Nuhu Usman as commander of the Violent Crime Response Unit.",
+            url="https://wbnmedia.com/fct-police-appoint-csp-nuhu-usman-as-vcru-commander-emphasise-professionalism/",
+            published_date="2026-03-01",
+        ),
+    ]
+    normalized = normalize_pep_profile({
+        "name": "Nuhu Usman",
+        "is_pep": True,
+        "pep_level": "High Risk (Level 1)",
+        "current_positions": ["Police Commander of The Violent Crime Response Unit"],
+        "previous_positions": [],
+        "titles": ["ASP", "Director Admin and Finance"],
+        "education": [
+            {
+                "degree": "Bachelor",
+                "institution": "Government Science Secondary School",
+                "source": "https://www.gmchma.gm.gov.ng/profiles/admin-and-finance",
+            }
+        ],
+        "reason": ["nuhu usman personally holds or held public office: Director Admin and Finance."],
+    }, "Nuhu Usman", ranked_results, "NG")
+
+    assert normalized["current_positions"] == ["Police Commander of The Violent Crime Response Unit"]
+    assert normalized["titles"] == ["ASP"]
+    assert normalized["education"] == []
+    assert normalized["reason"] == ["Holds the position of Police Commander of The Violent Crime Response Unit"]
+
+
+def test_tinubu_condolence_pages_do_not_supply_education_or_stale_age():
+    """Condolence/death pages should not leak education, and age should be recomputed sanely from DOB."""
+    ranked_results = [
+        StubResult(
+            title="President Tinubu Condoles with Dr Tunji Olowolafe on the Passing of His Wife",
+            text=(
+                "President Bola Ahmed Tinubu condoles with Dr Tunji Olowolafe on the passing of his wife. "
+                "The family described her as a graduate of the University of Lagos."
+            ),
+            url="https://statehouse.gov.ng/press-releases/president-tinubu-condoles-with-dr-tunji-olowolafe-on-the-passing-of-his-wife/",
+            published_date="2025-07-18",
+        ),
+    ]
+    normalized = normalize_pep_profile({
+        "name": "Bola Ahmed Tinubu",
+        "is_pep": True,
+        "pep_level": "High Risk (Level 1)",
+        "current_positions": ["President of the Federal Republic of Nigeria"],
+        "previous_positions": [],
+        "titles": ["President"],
+        "date_of_birth": "29 March 1952",
+        "age": {"value": "49", "confidence": "Medium"},
+        "education": [
+            {
+                "degree": "Diploma",
+                "institution": "Not specified",
+                "source": "https://statehouse.gov.ng/press-releases/president-tinubu-condoles-with-dr-tunji-olowolafe-on-the-passing-of-his-wife/",
+            }
+        ],
+        "reason": ["Bola Ahmed Tinubu personally holds or held public office: President."],
+    }, "Bola Ahmed Tinubu", ranked_results, "NG")
+
+    assert normalized["education"] == []
+    assert int(normalized["age"]["value"]) >= 73
+    assert normalized["current_positions"] == ["President of the Federal Republic of Nigeria"]
+
+
+def test_soft_biography_allegation_line_does_not_become_adverse_media():
+    """A generic profile piece that only notes denied allegations should not survive the adverse gate."""
+    ranked_results = [
+        {
+            "title": "Bola Tinubu - the 'godfather' who has been sworn in as Nigeria's president",
+            "url": "https://www.bbc.com/news/world-africa-profile-tinubu",
+            "published_date": "2023-05-29",
+            "highlights": ["There are also allegations of corruption against Mr Tinubu, which he denies."],
+            "text": "There are also allegations of corruption against Mr Tinubu, which he denies.",
+            "score": 0.8,
+        }
+    ]
+    normalized = normalize_adverse_profile(
+        {
+            "query": "bola tinubu",
+            "total": 1,
+            "media": [
+                {
+                    "headline": "Bola Tinubu - the 'godfather' who has been sworn in as Nigeria's president",
+                    "excerpt": "There are also allegations of corruption against Mr Tinubu, which he denies.",
+                    "score": 0.8,
+                    "tags": [["Corruption", 8]],
+                    "persons": ["Bola Tinubu"],
+                }
+            ],
+            "weighted_score": 94,
+            "reason": "Bola Tinubu - the 'godfather' who has been sworn in as Nigeria's president",
+            "status": "Potential High Risk",
+        },
+        "bola tinubu",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["status"] == "No Significant Adverse Media"
+
+
+def test_subject_ordering_probe_of_others_does_not_become_adverse_media():
+    """A subject ordering a probe into others should not be treated as the adverse actor."""
+    profile = {
+        "query": "John Mahama",
+        "media": [
+            {
+                "date": "2025-04-01T20:21:39.000Z",
+                "source": "https://www.pulse.com.gh/articles/news/mahama-orders-nib-cid-nacoc-to-probe-minoritys-drug-money-laundering-claims-2025040120213977319",
+                "headline": "Mahama orders NIB, CID, NACOC to probe Minority’s drug, money laundering claims | Pulse Ghana",
+                "excerpt": "President John Dramani Mahama has directed a full-scale investigation into allegations of suspected drug trafficking and money laundering.",
+                "score": 76,
+                "inferring": "Negative",
+                "tags": [["money laundering", 92], ["investigation", 64], ["drug trafficking", 88]],
+                "language": "English",
+                "persons": ["John Mahama", "John Dramani Mahama"],
+                "organizations": [],
+                "country": "",
+            }
+        ],
+        "weighted_score": 100,
+        "reason": "Mahama orders probe",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "John Mahama", [], "GH")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_biography_about_crackdown_on_corruption_is_not_subject_adverse_media():
+    """A profile mentioning the subject's corruption crackdown should not become adverse media."""
+    profile = {
+        "query": "Ngozi Okonjo-Iweala",
+        "media": [
+            {
+                "date": "2021-02-05T22:30:00.000Z",
+                "source": "https://www.bbc.com/news/world-africa-54903788",
+                "headline": "Ngozi Okonjo-Iweala makes history at WTO",
+                "excerpt": "But her reforms and especially her crackdown on corruption in the fuel sector, where some powerful importers claimed huge sums of money in subsidies.",
+                "score": 82,
+                "inferring": "Negative",
+                "tags": [["corruption", 82]],
+                "language": "English",
+                "persons": ["Ngozi Okonjo-Iweala"],
+                "organizations": [],
+                "country": "",
+            }
+        ],
+        "weighted_score": 100,
+        "reason": "Ngozi Okonjo-Iweala makes history at WTO",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Ngozi Okonjo-Iweala", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_profile_piece_about_facing_down_corruption_is_not_subject_adverse_media():
+    """A profile praising the subject for confronting corruption should not become adverse media."""
+    profile = {
+        "query": "Ngozi Okonjo-Iweala",
+        "media": [
+            {
+                "date": "2021-02-20T20:49:09.000Z",
+                "source": "https://www.bbc.co.uk/programmes/m000sgw3",
+                "headline": "BBC Radio 4 - Profile, Ngozi Okonjo-Iweala",
+                "excerpt": "As Nigeria's finance minister she faced down corruption, as a child she survived the country's civil war.",
+                "score": 82,
+                "inferring": "Negative",
+                "tags": [["corruption", 82]],
+                "language": "English",
+                "persons": ["Ngozi Okonjo-Iweala"],
+                "organizations": [],
+                "country": "NG",
+            }
+        ],
+        "weighted_score": 100,
+        "reason": "BBC Radio 4 - Profile, Ngozi Okonjo-Iweala",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Ngozi Okonjo-Iweala", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_fraud_conference_keynote_is_not_subject_adverse_media():
+    """A keynote or conference appearance about fraud should not become adverse media for the speaker."""
+    profile = {
+        "query": "Ngozi Okonjo-Iweala",
+        "media": [
+            {
+                "date": "2025-06-23T22:34:39.000Z",
+                "source": "https://www.fraudconferencenews.com/home/ngozi-okonjo-iweala-36th-annual-acfe-global-fraud-conference",
+                "headline": "Ngozi Okonjo-Iweala's Keynote Address at the ACFE Global Fraud Conference — Fraud Conference News",
+                "excerpt": "How fraud and corruption corrode every level of society was Dr. Ngozi Okonjo-Iweala’s message to conference attendees.",
+                "score": 83,
+                "inferring": "Negative",
+                "tags": [["fraud", 84], ["corruption", 82]],
+                "language": "English",
+                "persons": ["Ngozi Okonjo-Iweala"],
+                "organizations": [],
+                "country": "NG",
+            }
+        ],
+        "weighted_score": 100,
+        "reason": "conference keynote",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Ngozi Okonjo-Iweala", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_subject_warning_public_about_fraud_scheme_is_not_subject_adverse_media():
+    """A subject raising alarm about a fraud scheme should not become the adverse actor."""
+    profile = {
+        "query": "Ngozi Okonjo-Iweala",
+        "media": [
+            {
+                "date": "2026-02-11T11:36:01.000Z",
+                "source": "https://nporeports.com/okonjo-iweala-raises-alarm-over-fake-video-promoting-fraudulent-investment-scheme-to-nigerians/",
+                "headline": "Okonjo-Iweala Raises Alarm over Fake Video Promoting Fraudulent Investment Scheme to Nigerians - NPO Reports",
+                "excerpt": "The World Trade Organisation Director-General, Ngozi Okonjo-Iweala, has raised alarm over a fake video promoting a fraudulent investment scheme to Nigerians.",
+                "score": 84,
+                "inferring": "Negative",
+                "tags": [["fraud", 84]],
+                "language": "English",
+                "persons": ["Ngozi Okonjo-Iweala"],
+                "organizations": [],
+                "country": "NG",
+            }
+        ],
+        "weighted_score": 100,
+        "reason": "warning about fraud",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Ngozi Okonjo-Iweala", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_relative_bribery_story_does_not_become_subject_adverse_media():
+    """A bribery story about the subject's relative should not attach to the subject."""
+    profile = {
+        "query": "John Mahama",
+        "media": [
+            {
+                "date": "",
+                "source": "",
+                "headline": "Airbus bribery saga: Interpol declares Samuel Mahama, 3 others fugitives …orders their arrest",
+                "excerpt": "Interpol has declared Samuel Mahama, brother of John Mahama, and 3 others fugitives in the Airbus bribery saga.",
+                "score": 0.8,
+                "inferring": "Negative",
+                "tags": [["Bribery", 8], ["Fugitive", 9]],
+                "language": "English",
+                "persons": ["John Mahama"],
+                "organizations": ["Airbus", "Interpol"],
+                "country": "GH",
+            }
+        ],
+        "weighted_score": 84,
+        "reason": "relative bribery story",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "John Mahama", [], "GH")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+    assert normalized["total"] == 0
+
+
+def test_false_rumour_story_is_not_subject_adverse_media():
+    """False-rumour stories about the subject should not count as adverse media."""
+    profile = {
+        "query": "Tony Elumelu",
+        "total": 1,
+        "media": [
+            {
+                "headline": "Three suspects arrested for falsely claiming Tony Elumelu divorces wife",
+                "excerpt": "Police arrested three suspects for falsely claiming Tony Elumelu had divorced his wife.",
+                "score": 82,
+                "tags": [["fraud", 84]],
+                "persons": ["Tony Elumelu"],
+            }
+        ],
+        "weighted_score": 82,
+        "reason": "False rumour story",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Tony Elumelu", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_subject_commentary_on_corruption_probe_is_not_adverse_media():
+    """Commentary about corruption-probe recoveries should not become adverse on the speaker."""
+    profile = {
+        "query": "John Mahama",
+        "total": 1,
+        "media": [
+            {
+                "headline": "GH₵600 million recovered from corruption probes – Mahama",
+                "excerpt": "President John Dramani Mahama said GH₵600 million had been recovered from corruption probes launched by his administration.",
+                "score": 82,
+                "tags": [["corruption", 82]],
+                "persons": ["John Mahama"],
+                "country": "GH",
+            }
+        ],
+        "weighted_score": 82,
+        "reason": "GH₵600 million recovered from corruption probes – Mahama",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "John Mahama", [], "GH")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_semicolon_aggregation_headline_does_not_make_commentary_adverse():
+    """An adverse first clause should not spill into a later commentary clause about the subject."""
+    profile = {
+        "query": "Tony Elumelu",
+        "total": 1,
+        "media": [
+            {
+                "headline": "EFCC arrests Willie Obiano; Tony Elumelu laments increasing poverty, energy crisis",
+                "excerpt": "Tony Elumelu lamented increasing poverty and energy crisis while the first clause discussed a separate EFCC arrest.",
+                "score": 84,
+                "tags": [["fraud", 84]],
+                "persons": ["Tony Elumelu"],
+                "country": "NG",
+            }
+        ],
+        "weighted_score": 84,
+        "reason": "Aggregation headline",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "Tony Elumelu", [], "NG")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_ordered_manhunt_story_is_not_subject_adverse_media():
+    """Ordering a manhunt into others should not count as adverse media."""
+    profile = {
+        "query": "John Mahama",
+        "total": 1,
+        "media": [
+            {
+                "headline": "NSA scandal: President Mahama orders manhunt for NSA suspects",
+                "excerpt": "President John Dramani Mahama ordered a manhunt and full investigation into the scandal.",
+                "score": 76,
+                "tags": [["investigation", 64], ["scandal", 58]],
+                "persons": ["John Mahama", "John Dramani Mahama"],
+            }
+        ],
+        "weighted_score": 76,
+        "reason": "Orders manhunt",
+        "status": "Potential High Risk",
+    }
+
+    normalized = normalize_adverse_profile(profile, "John Mahama", [], "GH")
+
+    assert normalized["status"] == "No Significant Adverse Media"
+    assert normalized["total"] == 0
+
+
+def test_makinde_relative_death_page_does_not_mark_governor_deceased_or_demote_current_office():
+    """A page about the death of Seyi Makinde's relative should not mark Seyi deceased."""
+    ranked_results = [
+        StubResult(
+            title="Governor Seyi Makinde loses elder brother Sunday Makinde",
+            text=(
+                "Governor Seyi Makinde announced the passing of his elder brother, late Sunday Makinde. "
+                "Seyi Makinde currently serves as Governor of Oyo State."
+            ),
+            url="https://oyostate.example/makinde-loses-brother",
+            published_date="2025-08-10",
+        ),
+        StubResult(
+            title="Oyo State Government | MEET GOV. SEYI MAKINDE",
+            text="Seyi Makinde currently serves as Governor of Oyo State.",
+            url="https://oyostate.gov.ng/meet-gov-seyi-makinde/",
+            published_date="2025-08-11",
+        ),
+    ]
+    normalized = normalize_pep_profile({
+        "name": "Seyi Makinde",
+        "is_pep": True,
+        "pep_level": "High Risk (Level 1)",
+        "current_positions": ["Governor of Oyo State"],
+        "previous_positions": [],
+        "reason": [
+            "Seyi Makinde Seyi Makinde personally holds or held public office: Governor of Oyo State.",
+            "Seyi Makinde Seyi Makinde is the elder brother of Sunday Makinde, .",
+        ],
+        "alive_or_deceased": {"status": "Alive", "date_of_death": ""},
+    }, "Seyi Makinde", ranked_results, "NG")
+
+    assert normalized["alive_or_deceased"]["status"] == "Alive"
+    assert normalized["current_positions"] == ["Governor of Oyo State"]
+    assert normalized["previous_positions"] == []
+    assert all("brother of" not in reason.lower() for reason in normalized["reason"])
+
+
+def test_relative_death_sentence_does_not_mark_subject_deceased():
+    """A relative's death should not flip the subject to deceased."""
+    ranked_results = [
+        StubResult(
+            title="Narendra Modi mourns death of his mother",
+            text="Narendra Modi's mother died in Ahmedabad. Prime Minister Narendra Modi visited the family.",
+            url="https://example.com/modi-mother-died",
+            published_date="2025-08-10",
+        )
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Narendra Modi",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "current_positions": ["Prime Minister"],
+            "previous_positions": [],
+            "reason": ["Holds the position of Prime Minister"],
+            "alive_or_deceased": {"status": "Unknown", "date_of_death": ""},
+        },
+        "Narendra Modi",
+        ranked_results,
+        "IN",
+    )
+
+    assert normalized["alive_or_deceased"]["status"] != "Deceased"
+
+
+def test_elder_brother_of_commissioner_sentence_promotes_pep_association():
+    """An explicit elder-brother-of-commissioner sentence should produce a PEP association."""
+    ranked_results = [
+        StubResult(
+            title="Christopher Inalegwu: Commissioner's Brother Shot Dead on the Farm in Benue",
+            text=(
+                "Unknown men killed Christopher Inalegwu, the elder brother of the state's commissioner "
+                "of information, Michael Inalegwu, in Benue."
+            ),
+            url="https://news.example.com/christopher-inalegwu-shot-dead",
+            published_date="2022-02-01",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Christopher Inalegwu",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Christopher Inalegwu",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is True
+    assert "Michael Inalegwu" in normalized["basis_for_pep_association"]
+    assert "brother of" in normalized["reason"][0].lower()
+
+
+def test_natasha_wiki_style_senator_sentence_recovers_direct_pep():
+    """A senator biography sentence should recover a direct PEP match without needing the LLM to say it."""
+    ranked_results = [
+        StubResult(
+            title="Natasha Akpoti - Wikipedia",
+            text=(
+                "Natasha Hadiza Akpoti is a Nigerian politician and lawyer who serves as a member of the 10th Nigeria "
+                "National Assembly representing Kogi Central Senatorial District since 2023. "
+                "She is the first elected female senator in Kogi State."
+            ),
+            url="https://en.wikipedia.org/wiki/Natasha_Akpoti",
+            published_date="2026-05-01",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Natasha Akpoti",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Natasha Akpoti",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is True
+    assert "Senator" in normalized["current_positions"]
+    assert normalized["pep_level"] != "Not Applicable"
+
+
+def test_bola_tinubu_current_president_beats_previous_governor_sentence():
+    """Current-president wording should win over former-governor biography text for Bola Tinubu."""
+    ranked_results = [
+        StubResult(
+            title="Bola Tinubu",
+            text=(
+                "Asiwaju Bola Ahmed Adekunle Tinubu GCFR (born 29 March 1952) is a Nigerian politician serving as the "
+                "16th and current president of Nigeria since 2023. He previously served as the governor of Lagos State "
+                "from 1999 to 2007 and senator for Lagos West in the Third Republic."
+            ),
+            url="https://en.wikipedia.org/wiki/Tinubu",
+            published_date="2026-03-28",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Bola Tinubu",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": ["Asiwaju"],
+            "reason": [],
+        },
+        "Bola Tinubu",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["current_positions"] == ["President of the Federal Republic of Nigeria"]
+    assert "Governor" in normalized["previous_positions"]
+    assert normalized["date_of_birth"] == "1952-03-29"
+
+
+def test_private_sector_president_title_does_not_create_direct_pep():
+    """Corporate presidency should not become a direct public office."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Aliko Dangote",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "current_positions": ["President of the Dangote Group"],
+            "previous_positions": [],
+            "reason": ["Holds the position of President of the Dangote Group"],
+        },
+        "Aliko Dangote",
+        [],
+        "NG",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_level"] == "Not Applicable"
+    assert normalized["current_positions"] == []
+
+
+def test_spouse_reason_without_direct_office_is_not_upgraded_to_direct_pep():
+    """Spouse association should beat unsupported office leakage."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Michelle Obama",
+            "_classified": True,
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": ["President of the United States", "Vice President"],
+            "previous_positions": [],
+            "organisation_or_party": "United States Government",
+            "reason": ["Michelle Obama is the spouse of Barack Obama, President of the United States."],
+            "links": [],
+        },
+        "Michelle Obama",
+        [],
+        "US",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is True
+    assert normalized["current_positions"] == []
+    assert "spouse of Barack Obama" in normalized["basis_for_pep_association"]
+
+
+def test_classifier_family_association_is_preserved_even_without_evidence_pack_relatives():
+    """A classified family association should not be erased during normalization."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Hunter Biden",
+            "_classified": True,
+            "_classifier_category": "family_rca",
+            "is_pep": False,
+            "pep_level": "High Risk (Level 2)",
+            "pep_association": True,
+            "basis_for_pep_association": "child of Joe Biden, President",
+            "current_positions": [],
+            "previous_positions": [],
+            "reason": ["Hunter Biden is the child of Joe Biden, President."],
+            "country": "US",
+        },
+        "Hunter Biden",
+        [],
+        "US",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is True
+    assert normalized["basis_for_pep_association"] == "child of Joe Biden, President"
+    assert normalized["country"] == "US"
+
+
+def test_family_classifier_does_not_keep_leaked_high_office_positions():
+    """Family RCA outputs must not retain rescued high office labels as the subject's own office."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Tomisin Abimbola Adeniyi",
+            "_classified": True,
+            "_classifier_category": "family_rca",
+            "is_pep": False,
+            "pep_level": "High Risk (Level 2)",
+            "pep_association": True,
+            "basis_for_pep_association": "child of Ola Adeniji, Special Assistant to the President of Nigeria",
+            "current_positions": [
+                "President of the Federal Republic of Nigeria",
+                "President of the Nigeria",
+            ],
+            "previous_positions": [],
+            "organisation_or_party": "Federal Republic of Nigeria",
+            "reason": [
+                "Tomisin Abimbola Adeniyi is the child of Ola Adeniji, Special Assistant to the President of Nigeria."
+            ],
+            "country": "NG",
+        },
+        "Tomisin Abimbola Adeniyi",
+        [],
+        "NG",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is True
+    assert normalized["current_positions"] == []
+    assert normalized["organisation_or_party"] == ""
+    assert normalized["pep_level"] == "High Risk (Level 2)"
+
+
+def test_first_lady_position_infers_non_na_pep_level():
+    """First Lady roles should map to a real PEP level instead of Not Applicable."""
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "_classifier_category": "direct",
+            "name": "Tamunominini Olufunke Makinde",
+            "is_pep": True,
+            "pep_level": "Not Applicable",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": ["First Lady of Oyo State"],
+            "previous_positions": [],
+            "reason": [
+                "Tamunominini Olufunke Makinde personally holds or held public office: First Lady of Oyo State."
+            ],
+            "country": "NG",
+        },
+        "Tamunominini Olufunke Makinde",
+        [],
+        "NG",
+    )
+
+    assert normalized["is_pep"] is True
+    assert normalized["pep_level"] != "Not Applicable"
+
+
+def test_wrong_person_reason_text_does_not_count_as_direct_identity_support():
+    """A classifier's self-affirming reason should not rescue a wrong-person direct PEP match."""
+    ranked_results = [
+        StubResult(
+            title="Oyo State Government | MEET GOV. SEYI MAKINDE",
+            text="Seyi Makinde currently serves as Governor of Oyo State.",
+            url="https://oyostate.gov.ng/meet-gov-seyi-makinde/",
+            published_date="2026-01-28",
+        ),
+        StubResult(
+            title="Oluwaseyi Abiodun Makinde biography",
+            text="Seyi Makinde is the Executive Governor of Oyo State.",
+            url="https://example.com/seyi-makinde-biography",
+            published_date="2026-01-27",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "_classifier_category": "direct",
+            "name": "Feyi Makinde",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": ["Executive Governor of Oyo"],
+            "previous_positions": [],
+            "other_names": ["Seyi Makinde"],
+            "reason": [
+                "Feyi Makinde personally holds or held public office: Executive Governor of Oyo."
+            ],
+            "country": "NG",
+        },
+        "Feyi Makinde",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["pep_association"] is False
+    assert normalized["current_positions"] == []
+    assert "Seyi Makinde" not in normalized["other_names"]
+    assert "_classifier_category" not in normalized
+
+
+def test_tag_page_does_not_keep_classified_direct_pep_without_office_evidence():
+    """A tag/archive page naming the subject is not enough to keep a classifier direct-PEP office."""
+    ranked_results = [
+        StubResult(
+            title="Feyi Makinde - Punch Tags",
+            text="Latest updates mentioning Feyi Makinde.",
+            url="https://punchng.com/tags/feyi-makinde/",
+            published_date="2025-12-31",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "_classifier_category": "direct",
+            "name": "Feyi Makinde",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "organisation_or_party": "Government of Oyo State",
+            "current_positions": ["Executive Governor of Oyo"],
+            "previous_positions": [],
+            "reason": [
+                "Feyi Makinde personally holds or held public office: Executive Governor of Oyo."
+            ],
+            "country": "NG",
+        },
+        "Feyi Makinde",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is False
+    assert normalized["current_positions"] == []
+    assert normalized["pep_level"] == "Not Applicable"
+    assert "_classifier_category" not in normalized
+
+
+def test_first_lady_pages_do_not_leak_presidency_onto_michelle_obama():
+    """Nearby Barack Obama presidency mentions should not be assigned to Michelle Obama."""
+    ranked_results = [
+        StubResult(
+            title="The Obamas",
+            text=(
+                "President Barack Obama served as the 44th President of the United States from 2009 to 2017. "
+                "Michelle Obama served as First Lady of the United States from 2009 to 2017."
+            ),
+            url="https://example.com/the-obamas",
+            published_date="2024-01-01",
+        ),
+        StubResult(
+            title="First Lady Michelle Obama",
+            text="First Lady Michelle Obama served as First Lady of the United States from 2009 to 2017.",
+            url="https://example.com/michelle-obama",
+            published_date="2024-01-02",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "_classifier_category": "direct",
+            "name": "Michelle Obama",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": ["First Lady of the United States"],
+            "previous_positions": [],
+            "reason": ["Michelle Obama personally holds or held public office: First Lady of the United States."],
+            "country": "US",
+        },
+        "Michelle Obama",
+        ranked_results,
+        "US",
+    )
+
+    assert "President of the United States" not in normalized["current_positions"]
+
+
+def test_biography_page_outranks_mourning_page_for_pep_ranking():
+    """Mourning/obituary pages should not outrank a real biography page for the same public official."""
+    ranked = rank_pep_results(
+        "Bola Ahmed Tinubu",
+        [
+            StubResult(
+                title="Bola Tinubu loses first son",
+                text="National leader Bola Tinubu loses first son as leaders condole with the family.",
+                url="https://example.com/tinubu-loses-son",
+                published_date="2026-02-16",
+            ),
+            StubResult(
+                title="State House | Bola Ahmed Tinubu",
+                text="Bola Ahmed Tinubu currently serves as President of the Federal Republic of Nigeria.",
+                url="https://statehouse.gov.ng/team/bola-ahmed-tinubu/",
+                published_date="2026-02-15",
+            ),
+        ],
+        "NG",
+        limit=2,
+    )
+
+    assert ranked[0].url == "https://statehouse.gov.ng/team/bola-ahmed-tinubu/"
+
+
+def test_overlong_president_label_is_clipped_to_clean_country_label():
+    """Trailing party/appositive noise should be clipped off a president label."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Donald Trump",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "current_positions": ["President of the United States. A Member Of The Republican Party"],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["Donald Trump personally holds or held public office: 47th President of the United States."],
+        },
+        "Donald Trump",
+        [],
+        "US",
+    )
+
+    assert normalized["current_positions"] == ["President of the United States"]
+
+
+def test_dict_links_do_not_crash_country_inference():
+    """Country inference must tolerate dict-shaped links from model output."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Christine Lagarde",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 2)",
+            "current_positions": ["President of the European Commission"],
+            "previous_positions": [],
+            "reason": ["Holds the position of President of the European Commission"],
+            "links": [{"url": "https://example.fr/christine-lagarde"}],
+        },
+        "Christine Lagarde",
+        [],
+        "",
+    )
+
+    assert normalized["name"] == "Christine Lagarde"
+
+
+def test_explicit_country_context_beats_conflicting_inferred_country():
+    """Evidence-country drift should not override explicit caller or model country context."""
+    ranked_results = [
+        StubResult(
+            title="Hunter Biden joins board of Chinese investment firm",
+            text="Hunter Biden later joined a Chinese private equity firm while his father was vice president.",
+            url="https://example.com/hunter-biden-china",
+            published_date="2024-11-29",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Hunter Biden",
+            "_classified": True,
+            "_classifier_category": "family_rca",
+            "is_pep": False,
+            "pep_level": "High Risk (Level 2)",
+            "pep_association": True,
+            "basis_for_pep_association": "child of Joe Biden, President",
+            "current_positions": [],
+            "previous_positions": [],
+            "reason": ["Hunter Biden is the child of Joe Biden, President."],
+            "country": "US",
+        },
+        "Hunter Biden",
+        ranked_results,
+        "US",
+    )
+
+    assert normalized["country"] == "US"
+
+
+def test_hyphenated_surname_biography_page_is_not_rejected_as_profile_mismatch():
+    """Hyphenated surnames should not trip the two-token profile-mismatch guard."""
+    ranked_results = [
+        StubResult(
+            title="Biography – Dr Ngozi Okonjo-Iweala",
+            text=(
+                "Ngozi Okonjo-Iweala is the Director-General of the World Trade Organization (WTO), "
+                "the first woman and first African to hold the position."
+            ),
+            url="https://ngoziokonjoiweala.org/biography-2/",
+            published_date="2024-11-29",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Ngozi Okonjo-Iweala",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Ngozi Okonjo-Iweala",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is True
+    assert [value.lower() for value in normalized["current_positions"]] == ["director-general of the world trade organization"]
+
+
+def test_hyphenated_surname_biography_can_rescue_false_negative_classifier_path():
+    """A classified false negative should still be rescued from strong DG evidence."""
+    ranked_results = [
+        StubResult(
+            title="Biography - Dr Ngozi Okonjo-Iweala",
+            text=(
+                "Ngozi Okonjo-Iweala is the Director-General of the World Trade Organization (WTO), "
+                "the first woman and first African to hold the position."
+            ),
+            url="https://ngoziokonjoiweala.org/biography-2/",
+            published_date="2024-11-29",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "name": "Ngozi Okonjo-Iweala",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Ngozi Okonjo-Iweala",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is True
+    assert normalized["pep_level"] == "High Risk (Level 2)"
+    assert [value.lower() for value in normalized["current_positions"]] == ["director-general of the world trade organization"]
+
+
+def test_unrelated_appointment_sentence_does_not_make_director_general_role_speculative():
+    """A separate appointment sentence should not suppress a supported DG role."""
+    ranked_results = [
+        StubResult(
+            title="Biography - Dr Ngozi Okonjo-Iweala",
+            text=(
+                "Ngozi Okonjo-Iweala is the Director-General of the World Trade Organization. "
+                "She was appointed as African Union Special Envoy to mobilise support."
+            ),
+            url="https://ngoziokonjoiweala.org/biography-2/",
+            published_date="2024-11-29",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "_classified": True,
+            "name": "Ngozi Okonjo-Iweala",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 2)",
+            "pep_association": False,
+            "basis_for_pep_association": "",
+            "current_positions": ["Director-General of the World Trade Organization"],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["Ngozi Okonjo-Iweala personally holds or held public office: Director-General of the World Trade Organization."],
+        },
+        "Ngozi Okonjo-Iweala",
+        ranked_results,
+        "NG",
+    )
+
+    assert normalized["is_pep"] is True
+    assert [value.lower() for value in normalized["current_positions"]] == ["director-general of the world trade organization"]
+
+
+def test_reason_president_fallback_does_not_turn_us_president_into_nigeria_president():
+    """Reason parsing must not map a U.S. president to Nigeria when the country is explicit."""
+    normalized = normalize_pep_profile(
+        {
+            "name": "Donald Trump",
+            "is_pep": True,
+            "pep_level": "High Risk (Level 1)",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["Donald Trump personally holds or held public office: President of the United States."],
+        },
+        "Donald Trump",
+        [],
+        "US",
+    )
+
+    assert normalized["current_positions"] == ["President of the United States"]
+
+
+def test_president_elect_campaign_language_does_not_create_current_presidency():
+    """Election or president-elect coverage should not mint a current presidency."""
+    ranked_results = [
+        StubResult(
+            title="Peter Obi: Nigeria presidential candidate profile",
+            text=(
+                "Peter Obi is a former governor of Anambra State and presidential candidate "
+                "who ran in the 2023 election. Supporters discussed whether Obi could become president."
+            ),
+            url="https://example.com/peter-obi-profile",
+            published_date="2023-03-02",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Peter Obi",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Peter Obi",
+        ranked_results,
+        "NG",
+    )
+
+    assert "President of the Federal Republic of Nigeria" not in normalized["current_positions"]
+    assert "Governor" in normalized["previous_positions"]
+    assert normalized["reason"] == ["Previously held the position of Governor"]
+
+
+def test_run_for_position_of_president_language_does_not_create_current_presidency():
+    """Running-for-president language should not mint a current presidency."""
+    ranked_results = [
+        StubResult(
+            title="About Peter Obi",
+            text=(
+                "Peter Obi served as Governor of Anambra State from 2006 to 2014. "
+                "On 24 March 2022, Peter Obi declared his intention to run for the position of President of Nigeria."
+            ),
+            url="https://example.com/about-peter-obi",
+            published_date="2024-01-01",
+        ),
+    ]
+    normalized = normalize_pep_profile(
+        {
+            "name": "Peter Obi",
+            "is_pep": False,
+            "pep_level": "Not Applicable",
+            "current_positions": [],
+            "previous_positions": [],
+            "titles": [],
+            "reason": ["No clear evidence of a PEP match found in the search results"],
+        },
+        "Peter Obi",
+        ranked_results,
+        "NG",
+    )
+
+    assert "President of the Federal Republic of Nigeria" not in normalized["current_positions"]
+    assert "Governor" in normalized["previous_positions"]

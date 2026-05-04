@@ -52,7 +52,18 @@ from typing import Any
  
 from backend.app.config import settings
 from backend.app.services.audit_service import log_screening_event
-from backend.app.services.exa_service import build_name_variants, search_adverse_media, search_pep
+from backend.app.services.confidence_service import build_confidence_summary
+from backend.app.services.exa_service import (
+    build_name_variants,
+    search_adverse_hard_case,
+    search_adverse_media,
+    search_pep,
+    search_pep_hard_case,
+)
+from backend.app.services.identity_rerank_service import (
+    rerank_adverse_identity_matches,
+    rerank_pep_identity_matches,
+)
 from backend.app.services.llm_service import analyse_adverse_media, analyse_pep
 from backend.app.services.normalization_service import (
     normalize_adverse_profile,
@@ -60,8 +71,26 @@ from backend.app.services.normalization_service import (
     rank_adverse_results,
     rank_pep_results,
 )
+from backend.app.services.risk_engine import build_aggregate_risk
  
  
+# ---------------------------------------------------------------------------
+# Internal response cleanup helpers
+# ---------------------------------------------------------------------------
+
+def _strip_internal_fields(value: Any) -> Any:
+    """Recursively remove internal helper keys from outward-facing payloads."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_internal_fields(inner)
+            for key, inner in value.items()
+            if key not in {"_classified", "_classifier_category"}
+        }
+    if isinstance(value, list):
+        return [_strip_internal_fields(item) for item in value]
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Main orchestration entry-point
 # ---------------------------------------------------------------------------
@@ -177,7 +206,70 @@ async def run_full_screening(
     # ------------------------------------------------------------------
     ranked_pep_results = rank_pep_results(query, pep_result["results"], country, limit=12)
     ranked_adverse_results = rank_adverse_results(query, adverse_result["results"], country)
- 
+    ranked_pep_results, pep_rerank_metadata = rerank_pep_identity_matches(query, ranked_pep_results, country)
+    ranked_adverse_results, adverse_rerank_metadata = rerank_adverse_identity_matches(query, ranked_adverse_results, country)
+    retrieval_fallback = _empty_retrieval_fallback_metadata()
+
+    # If the raw search looked "full" only because it was noisy, the reranker may
+    # strip it down to a much thinner effective evidence set. In that case we pay
+    # for one small identity-guided fallback pass, then rerank again.
+    if _should_run_ambiguity_fallback(
+        pep_result,
+        adverse_result,
+        pep_rerank_metadata,
+        adverse_rerank_metadata,
+    ):
+        pep_result, adverse_result, retrieval_fallback = await _expand_ambiguity_fallback(
+            query=query,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+            pep_result=pep_result,
+            adverse_result=adverse_result,
+            ranked_pep_results=ranked_pep_results,
+            pep_rerank_metadata=pep_rerank_metadata,
+            adverse_rerank_metadata=adverse_rerank_metadata,
+        )
+        if retrieval_fallback["triggered"]:
+            ranked_pep_results = rank_pep_results(query, pep_result["results"], country, limit=12)
+            ranked_adverse_results = rank_adverse_results(query, adverse_result["results"], country)
+            ranked_pep_results, pep_rerank_metadata = rerank_pep_identity_matches(query, ranked_pep_results, country)
+            ranked_adverse_results, adverse_rerank_metadata = rerank_adverse_identity_matches(query, ranked_adverse_results, country)
+    hard_case_fallback = _empty_retrieval_fallback_metadata()
+    if _should_run_hard_case_fallback(
+        pep_result,
+        adverse_result,
+        pep_rerank_metadata,
+        adverse_rerank_metadata,
+    ):
+        pep_result, adverse_result, hard_case_fallback = await _expand_hard_case_fallback(
+            query=query,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+            pep_result=pep_result,
+            adverse_result=adverse_result,
+            pep_rerank_metadata=pep_rerank_metadata,
+            adverse_rerank_metadata=adverse_rerank_metadata,
+        )
+        if hard_case_fallback["triggered"]:
+            ranked_pep_results = rank_pep_results(query, pep_result["results"], country, limit=12)
+            ranked_adverse_results = rank_adverse_results(query, adverse_result["results"], country)
+            ranked_pep_results, pep_rerank_metadata = rerank_pep_identity_matches(query, ranked_pep_results, country)
+            ranked_adverse_results, adverse_rerank_metadata = rerank_adverse_identity_matches(query, ranked_adverse_results, country)
+
+    pep_adverse_recovery = _empty_pep_adverse_recovery_metadata()
+    if not ranked_adverse_results and ranked_pep_results:
+        recovered_adverse = _recover_adverse_from_pep_evidence(query, ranked_pep_results, country)
+        if recovered_adverse:
+            ranked_adverse_results = rank_adverse_results(query, recovered_adverse, country)
+            ranked_adverse_results, adverse_rerank_metadata = rerank_adverse_identity_matches(query, ranked_adverse_results, country)
+            pep_adverse_recovery = {
+                "triggered": True,
+                "candidate_count": len(recovered_adverse),
+                "kept_count": len(ranked_adverse_results),
+            }
+
     # Prefer a fuller canonical name for LLM analysis when a short query (e.g.
     # "Bola Tinubu") can be resolved to a formal full name from evidence.
     pep_analysis_query = _analysis_query_for_pep(query, ranked_pep_results)
@@ -239,11 +331,35 @@ async def run_full_screening(
         ranked_adverse_results,
         country,
     )
+    confidence, diagnostics = build_confidence_summary(
+        query=query,
+        pep_profile=pep_profile,
+        adverse_profile=adverse_profile,
+        ranked_pep_results=ranked_pep_results,
+        ranked_adverse_results=ranked_adverse_results,
+        pep_search_payload=pep_result,
+        adverse_search_payload=adverse_result,
+    )
+    diagnostics["pep_identity_rerank"] = pep_rerank_metadata
+    diagnostics["adverse_identity_rerank"] = adverse_rerank_metadata
+    diagnostics["retrieval_fallback"] = retrieval_fallback
+    diagnostics["hard_case_retrieval"] = hard_case_fallback
+    diagnostics["adverse_recovered_from_pep"] = pep_adverse_recovery
+    diagnostics["audit_log_error"] = ""
+    aggregate_risk = build_aggregate_risk(
+        pep_profile=pep_profile,
+        adverse_profile=adverse_profile,
+        confidence=confidence,
+    )
  
     api_result = {
         "pep": pep_profile,
         "adverse_media": adverse_profile,
+        "confidence": confidence,
+        "aggregate_risk": aggregate_risk,
+        "diagnostics": diagnostics,
     }
+    api_result = _strip_internal_fields(api_result)
  
     # ------------------------------------------------------------------
     # Step 6: Audit logging
@@ -277,16 +393,20 @@ async def run_full_screening(
         ),
     }
  
-    await log_screening_event(
-        {
-            "screening_id": screening_id,
-            "entity_name": query,
-            "entity_type": "person",
-            "aggregate_risk": adverse_profile.get("status", "UNKNOWN"),
-            "requested_by": requested_by,
-            "payload": audit_result,
-        }
-    )
+    try:
+        await log_screening_event(
+            {
+                "screening_id": screening_id,
+                "entity_name": query,
+                "entity_type": "person",
+                "aggregate_risk": aggregate_risk.get("risk_band", "UNKNOWN"),
+                "requested_by": requested_by,
+                "payload": audit_result,
+            }
+        )
+    except Exception as exc:
+        diagnostics["audit_log_error"] = str(exc)
+        api_result["diagnostics"]["audit_log_error"] = str(exc)
     return api_result
  
  
@@ -429,6 +549,144 @@ async def _expand_adverse_from_pep_identity(
         return_exceptions=True,
     )
     return _merge_search_payloads(adverse_result, additions)
+
+
+async def _expand_ambiguity_fallback(
+    query: str,
+    country: str,
+    start_date: str | None,
+    end_date: str | None,
+    pep_result: dict[str, Any],
+    adverse_result: dict[str, Any],
+    ranked_pep_results: list[Any],
+    pep_rerank_metadata: dict[str, Any],
+    adverse_rerank_metadata: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run a tiny identity-guided fallback pass when reranking leaves too little signal.
+
+    The earlier expansion gates look at raw retrieval counts. This helper covers the
+    narrower case where the search volume exists, but the reranker had to discard most
+    of it as wrong-person noise. We only search extra variants that were not already
+    covered by issued queries, and we keep the fan-out deliberately small.
+    """
+    pep_needed = _pep_effectively_thin_after_rerank(pep_result, pep_rerank_metadata)
+    adverse_needed = _adverse_effectively_thin_after_rerank(adverse_result, adverse_rerank_metadata)
+    if not pep_needed and not adverse_needed:
+        return pep_result, adverse_result, _empty_retrieval_fallback_metadata()
+
+    variants = build_name_variants(query, ranked_pep_results or pep_result.get("results", []))
+    pep_extra_variants = [
+        variant
+        for variant in variants[1:3]
+        if variant.lower() != query.lower()
+        and _variant_needs_separate_search(variant, pep_result.get("query_variants_used", []))
+    ] if pep_needed else []
+    adverse_extra_variants = [
+        variant
+        for variant in variants[1:3]
+        if variant.lower() != query.lower()
+        and _variant_needs_separate_search(variant, adverse_result.get("query_variants_used", []))
+    ] if adverse_needed else []
+
+    if not pep_extra_variants and not adverse_extra_variants:
+        metadata = _empty_retrieval_fallback_metadata()
+        metadata["reason"] = _dedupe_strings([
+            *(_fallback_reasons_for_pep(pep_result, pep_rerank_metadata) if pep_needed else []),
+            *(_fallback_reasons_for_adverse(adverse_result, adverse_rerank_metadata) if adverse_needed else []),
+        ])
+        metadata["variant_candidates"] = variants[1:3]
+        return pep_result, adverse_result, metadata
+
+    pep_before = len(pep_result.get("results", []))
+    adverse_before = len(adverse_result.get("results", []))
+    pep_tasks = [
+        search_pep(
+            entity_name=variant,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+            num_results=4,
+        )
+        for variant in pep_extra_variants
+    ]
+    adverse_tasks = [
+        search_adverse_media(
+            entity_name=variant,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+            num_results=4,
+        )
+        for variant in adverse_extra_variants
+    ]
+    pep_expansions = await asyncio.gather(*pep_tasks, return_exceptions=True) if pep_tasks else []
+    adverse_expansions = await asyncio.gather(*adverse_tasks, return_exceptions=True) if adverse_tasks else []
+
+    pep_result = _merge_search_payloads(pep_result, pep_expansions)
+    adverse_result = _merge_search_payloads(adverse_result, adverse_expansions)
+    metadata = {
+        "triggered": True,
+        "reason": _dedupe_strings([
+            *(_fallback_reasons_for_pep(pep_result, pep_rerank_metadata) if pep_needed else []),
+            *(_fallback_reasons_for_adverse(adverse_result, adverse_rerank_metadata) if adverse_needed else []),
+        ]),
+        "variant_candidates": _dedupe_strings([*pep_extra_variants, *adverse_extra_variants]),
+        "pep_requested": len(pep_extra_variants),
+        "adverse_requested": len(adverse_extra_variants),
+        "pep_added_results": max(0, len(pep_result.get("results", [])) - pep_before),
+        "adverse_added_results": max(0, len(adverse_result.get("results", [])) - adverse_before),
+    }
+    return pep_result, adverse_result, metadata
+
+
+async def _expand_hard_case_fallback(
+    query: str,
+    country: str,
+    start_date: str | None,
+    end_date: str | None,
+    pep_result: dict[str, Any],
+    adverse_result: dict[str, Any],
+    pep_rerank_metadata: dict[str, Any],
+    adverse_rerank_metadata: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run a tiny semantic-style Exa fallback for genuinely hard cases only."""
+    pep_needed = _pep_should_run_hard_case(pep_result, pep_rerank_metadata)
+    adverse_needed = _adverse_should_run_hard_case(adverse_result, adverse_rerank_metadata)
+    if not pep_needed and not adverse_needed:
+        return pep_result, adverse_result, _empty_retrieval_fallback_metadata()
+
+    pep_before = len(pep_result.get("results", []))
+    adverse_before = len(adverse_result.get("results", []))
+    pep_addition, adverse_addition = await asyncio.gather(
+        search_pep_hard_case(
+            entity_name=query,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+        ) if pep_needed else _resolved_async(None),
+        search_adverse_hard_case(
+            entity_name=query,
+            country=country,
+            start_date=start_date,
+            end_date=end_date,
+        ) if adverse_needed else _resolved_async(None),
+    )
+
+    pep_result = _merge_search_payloads(pep_result, [pep_addition] if pep_addition else [])
+    adverse_result = _merge_search_payloads(adverse_result, [adverse_addition] if adverse_addition else [])
+    metadata = {
+        "triggered": bool(pep_addition or adverse_addition),
+        "reason": _dedupe_strings([
+            *(_hard_case_reasons_for_pep(pep_result, pep_rerank_metadata) if pep_needed else []),
+            *(_hard_case_reasons_for_adverse(adverse_result, adverse_rerank_metadata) if adverse_needed else []),
+        ]),
+        "variant_candidates": [],
+        "pep_requested": len((pep_addition or {}).get("query_variants_used", [])) if isinstance(pep_addition, dict) else 0,
+        "adverse_requested": len((adverse_addition or {}).get("query_variants_used", [])) if isinstance(adverse_addition, dict) else 0,
+        "pep_added_results": max(0, len(pep_result.get("results", [])) - pep_before),
+        "adverse_added_results": max(0, len(adverse_result.get("results", [])) - adverse_before),
+    }
+    return pep_result, adverse_result, metadata
  
  
 # ---------------------------------------------------------------------------
@@ -540,6 +798,190 @@ def _should_expand_adverse_from_identity(adverse_result: dict[str, Any]) -> bool
     """
     adverse_count = len(adverse_result.get("results", []))
     return bool(adverse_result.get("thin_footprint") or adverse_count < 2)
+
+
+def _should_run_ambiguity_fallback(
+    pep_result: dict[str, Any],
+    adverse_result: dict[str, Any],
+    pep_rerank_metadata: dict[str, Any],
+    adverse_rerank_metadata: dict[str, Any],
+) -> bool:
+    """Return ``True`` when post-rerank evidence is effectively thin or heavily filtered.
+
+    This gate exists to catch a specific failure mode: the base search returns a
+    reasonable number of pages, but reranking shows that most of them were weak or
+    wrong-person matches. We only do extra retrieval when the kept evidence is still
+    sparse after that filtering.
+    """
+    return bool(
+        _pep_effectively_thin_after_rerank(pep_result, pep_rerank_metadata)
+        or _adverse_effectively_thin_after_rerank(adverse_result, adverse_rerank_metadata)
+    )
+
+
+def _should_run_hard_case_fallback(
+    pep_result: dict[str, Any],
+    adverse_result: dict[str, Any],
+    pep_rerank_metadata: dict[str, Any],
+    adverse_rerank_metadata: dict[str, Any],
+) -> bool:
+    """Return ``True`` when hard-case semantic retrieval is justified after cheaper fallbacks."""
+    return bool(
+        _pep_should_run_hard_case(pep_result, pep_rerank_metadata)
+        or _adverse_should_run_hard_case(adverse_result, adverse_rerank_metadata)
+    )
+
+
+def _pep_effectively_thin_after_rerank(
+    pep_result: dict[str, Any],
+    rerank_metadata: dict[str, Any],
+) -> bool:
+    """Return ``True`` when the surviving PEP evidence is too thin after reranking."""
+    kept_count = int(rerank_metadata.get("kept_count", len(pep_result.get("results", []))) or 0)
+    filtered_count = int(rerank_metadata.get("filtered_out_count", 0) or 0)
+    strong_count = int(rerank_metadata.get("strong_match_count", 0) or 0)
+    return bool(
+        pep_result.get("thin_footprint")
+        or kept_count < 2
+        or (filtered_count >= 3 and strong_count <= 1 and kept_count <= 2)
+    )
+
+
+def _adverse_effectively_thin_after_rerank(
+    adverse_result: dict[str, Any],
+    rerank_metadata: dict[str, Any],
+) -> bool:
+    """Return ``True`` when the surviving adverse evidence is still too sparse after reranking."""
+    kept_count = int(rerank_metadata.get("kept_count", len(adverse_result.get("results", []))) or 0)
+    filtered_count = int(rerank_metadata.get("filtered_out_count", 0) or 0)
+    strong_count = int(rerank_metadata.get("strong_match_count", 0) or 0)
+    return bool(
+        adverse_result.get("thin_footprint")
+        or kept_count < 1
+        or (filtered_count >= 2 and strong_count == 0 and kept_count <= 1)
+    )
+
+
+def _pep_should_run_hard_case(
+    pep_result: dict[str, Any],
+    rerank_metadata: dict[str, Any],
+) -> bool:
+    """Escalate to semantic-style PEP retrieval only when cheaper paths still left major ambiguity."""
+    result_count = len(pep_result.get("results", []))
+    kept_count = int(rerank_metadata.get("kept_count", len(pep_result.get("results", []))) or 0)
+    strong_count = int(rerank_metadata.get("strong_match_count", 0) or 0)
+    filtered_count = int(rerank_metadata.get("filtered_out_count", 0) or 0)
+    return bool(
+        result_count > 0
+        and (kept_count > 0 or filtered_count > 0)
+        and strong_count == 0
+        and _pep_effectively_thin_after_rerank(pep_result, rerank_metadata)
+        and filtered_count >= 3
+    )
+
+
+def _adverse_should_run_hard_case(
+    adverse_result: dict[str, Any],
+    rerank_metadata: dict[str, Any],
+) -> bool:
+    """Escalate to semantic-style adverse retrieval only when cheaper paths still left major ambiguity."""
+    result_count = len(adverse_result.get("results", []))
+    kept_count = int(rerank_metadata.get("kept_count", len(adverse_result.get("results", []))) or 0)
+    strong_count = int(rerank_metadata.get("strong_match_count", 0) or 0)
+    filtered_count = int(rerank_metadata.get("filtered_out_count", 0) or 0)
+    return bool(
+        result_count > 0
+        and (kept_count > 0 or filtered_count > 0)
+        and _adverse_effectively_thin_after_rerank(adverse_result, rerank_metadata)
+        and strong_count == 0
+        and filtered_count >= 2
+    )
+
+
+def _fallback_reasons_for_pep(pep_result: dict[str, Any], rerank_metadata: dict[str, Any]) -> list[str]:
+    """Summarize why the ambiguity fallback was needed on the PEP side."""
+    reasons: list[str] = []
+    if pep_result.get("thin_footprint"):
+        reasons.append("pep_thin_footprint")
+    if _pep_effectively_thin_after_rerank(pep_result, rerank_metadata):
+        reasons.append("pep_effectively_thin_after_rerank")
+    return reasons
+
+
+def _fallback_reasons_for_adverse(adverse_result: dict[str, Any], rerank_metadata: dict[str, Any]) -> list[str]:
+    """Summarize why the ambiguity fallback was needed on the adverse side."""
+    reasons: list[str] = []
+    if adverse_result.get("thin_footprint"):
+        reasons.append("adverse_thin_footprint")
+    if _adverse_effectively_thin_after_rerank(adverse_result, rerank_metadata):
+        reasons.append("adverse_effectively_thin_after_rerank")
+    return reasons
+
+
+def _hard_case_reasons_for_pep(pep_result: dict[str, Any], rerank_metadata: dict[str, Any]) -> list[str]:
+    """Summarize why the semantic-style fallback was needed on the PEP side."""
+    reasons = []
+    if _pep_should_run_hard_case(pep_result, rerank_metadata):
+        reasons.append("pep_hard_case_ambiguity")
+    return reasons
+
+
+def _hard_case_reasons_for_adverse(adverse_result: dict[str, Any], rerank_metadata: dict[str, Any]) -> list[str]:
+    """Summarize why the semantic-style fallback was needed on the adverse side."""
+    reasons = []
+    if _adverse_should_run_hard_case(adverse_result, rerank_metadata):
+        reasons.append("adverse_hard_case_ambiguity")
+    return reasons
+
+
+def _empty_retrieval_fallback_metadata() -> dict[str, Any]:
+    """Return a stable diagnostics block for the ambiguity-driven retrieval fallback."""
+    return {
+        "triggered": False,
+        "reason": [],
+        "variant_candidates": [],
+        "pep_requested": 0,
+        "adverse_requested": 0,
+        "pep_added_results": 0,
+        "adverse_added_results": 0,
+    }
+
+
+def _empty_pep_adverse_recovery_metadata() -> dict[str, Any]:
+    """Return diagnostics for the PEP-side adverse recovery path."""
+    return {
+        "triggered": False,
+        "candidate_count": 0,
+        "kept_count": 0,
+    }
+
+
+def _recover_adverse_from_pep_evidence(
+    query: str,
+    ranked_pep_results: list[Any],
+    country: str,
+) -> list[dict[str, Any]]:
+    """Promote clearly adverse PEP-side evidence when dedicated adverse retrieval is empty.
+
+    This is deliberately narrow: we only synthesize adverse candidates from PEP
+    evidence after the dedicated adverse path has come back empty. That lets us
+    recover obvious misconduct stories already present in the evidence pool
+    without changing the happy-path retrieval design.
+    """
+    recovered: list[dict[str, Any]] = []
+    for item in ranked_pep_results[:6]:
+        recovered.append(
+            {
+                "title": getattr(item, "title", "") or "",
+                "url": getattr(item, "url", "") or "",
+                "published_date": str(getattr(item, "published_date", "") or ""),
+                "highlights": list(getattr(item, "highlights", []) or []),
+                "text": getattr(item, "text", "") or "",
+                "score": float(getattr(item, "score", 0) or 0),
+                "country": country,
+            }
+        )
+    return recovered
  
  
 def _variant_needs_separate_search(variant: str, used_queries: list[str]) -> bool:

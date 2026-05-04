@@ -94,9 +94,21 @@ def _name_tokens(value: str) -> list[str]:
  
     Example:
         >>> _name_tokens("John Ahmed Doe")
-        ['John', 'Ahmed1', 'Doe']
+        ['John', 'Ahmed', 'Doe']
     """
     return [token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", str(value or "")) if token]
+
+
+def _country_query_text(value: str) -> str:
+    """Expand common ISO country codes into search-friendly country names."""
+    code = str(value or "").strip().upper()
+    aliases = {
+        "NG": "Nigeria",
+        "US": "United States",
+        "GB": "United Kingdom",
+        "ZM": "Zambia",
+    }
+    return aliases.get(code, str(value or "").strip())
  
  
 def _result_text(item: Any) -> str:
@@ -481,7 +493,7 @@ def build_pep_queries(
     """
  
     base = entity_name.strip()
-    geo = country.strip()
+    geo = _country_query_text(country)
  
     # Derive alias candidates: the explicit alias plus any programmatically
     # generated compact variants (first + last name only).
@@ -552,6 +564,7 @@ def build_pep_queries(
     # Relatives and Close Associates (RCA) — FATF PEP extension
     rca = [
         "son of president daughter of governor",
+        "brother of governor sister of senator relative of politician",
         "wife of minister husband of senator",
         "associate of politician close ally government official",
         "linked to politically exposed person",
@@ -587,7 +600,20 @@ def build_pep_queries(
  
     # Direct biography query with quoted name is universally high-signal.
     tier1.append(f'"{base}" government official biography')
- 
+
+    # For longer formal names, also surface the compact alias early. This helps
+    # when official pages use the short public form more often than the fully
+    # expanded legal name (for example "Bola Tinubu" vs "Bola Ahmed Tinubu").
+    promoted_aliases = [
+        alias_text
+        for alias_text in _dedupe_queries(alias_candidates)
+        if alias_text and alias_text.lower() != base.lower()
+    ]
+    for alias_text in promoted_aliases[:1]:
+        tier1.append(f'"{alias_text}" government official biography')
+        if geo:
+            tier1.append(f"{alias_text} {geo} government official biography")
+
     # Geo-scoped queries are reliable disambiguation anchors.
     if geo:
         tier1.extend([
@@ -610,7 +636,13 @@ def build_pep_queries(
     # Broad coverage across all PEP categories; fires after tier1.
     # Provides recall for edge cases where tier1 returns a thin footprint.
     # ------------------------------------------------------------------
-    tier2: list[str] = [f'"{base}" {terms}' for terms in all_categories]
+    tier2: list[str] = [
+        f'"{base}" obituary',
+        f'"{base}" death notice',
+        f'"{base}" brother of governor commissioner senator minister politician',
+        f'"{base}" sister of governor commissioner senator minister politician',
+        *[f'"{base}" {terms}' for terms in all_categories],
+    ]
  
     # Geo registry queries are powerful but broad — keep them in tier2.
     if geo:
@@ -685,7 +717,7 @@ def build_adverse_media_queries(
     """
  
     base = entity_name.strip()
-    geo = country.strip()
+    geo = _country_query_text(country)
  
     # Derive alias candidates: explicit alias + compact first+last variant.
     alias_candidates = [alias.strip(), *_derived_query_aliases(base)]
@@ -855,6 +887,59 @@ def build_adverse_media_queries(
             f"government official {geo} arrested corruption murder kidnapping fraud {entity_name}"
         )
  
+    return _dedupe_queries(queries)
+
+
+def build_pep_hard_case_queries(
+    entity_name: str,
+    country: str = "",
+) -> list[str]:
+    """Build a tiny natural-language query pack for ambiguous or thin PEP cases.
+
+    These queries are intentionally broader and more semantic than the main
+    keyword packs. They are not part of the default retrieval path; they exist
+    only as a fallback when the cheaper staged queries plus reranking still
+    leave us with too little trustworthy identity support.
+    """
+    base = entity_name.strip()
+    geo = _country_query_text(country)
+    queries = [
+        f'"{base}" biography public office government official',
+        f'"{base}" current or former government office biography',
+        f'"{base}" brother sister son daughter spouse associate of politician government official obituary',
+    ]
+    if geo:
+        queries = [
+            f'"{base}" {geo} biography public office government official',
+            f'"{base}" {geo} current or former government office biography',
+            f'"{base}" {geo} brother sister son daughter spouse associate of politician government official obituary',
+        ]
+    return _dedupe_queries(queries)
+
+
+def build_adverse_hard_case_queries(
+    entity_name: str,
+    country: str = "",
+) -> list[str]:
+    """Build a tiny natural-language query pack for ambiguous or thin adverse cases.
+
+    The aim is to widen semantic coverage for hard cases without globally
+    increasing query fan-out. These queries are only used behind an explicit
+    diagnostics gate in the orchestration layer.
+    """
+    base = entity_name.strip()
+    geo = _country_query_text(country)
+    queries = [
+        f'"{base}" accused investigated arrested dismissed sanctioned wrongdoing',
+        f'"{base}" corruption fraud abuse violence killing scandal probe',
+        f'"{base}" extrajudicial killing police brutality investigation',
+    ]
+    if geo:
+        queries = [
+            f'"{base}" {geo} accused investigated arrested dismissed sanctioned wrongdoing',
+            f'"{base}" {geo} corruption fraud abuse violence killing scandal probe',
+            f'"{base}" {geo} extrajudicial killing police brutality investigation',
+        ]
     return _dedupe_queries(queries)
  
  
@@ -1324,5 +1409,89 @@ async def search_adverse_media(
         # Fewer than 3 results may indicate a genuinely low-risk entity or a
         # name/spelling mismatch — worth flagging for manual review.
         "thin_footprint": len(deduped) < 3,
+        "errors": errors,
+    }
+
+
+async def search_pep_hard_case(
+    entity_name: str,
+    country: str = "",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    num_results: int = 4,
+) -> dict[str, Any]:
+    """Run a minimal semantic-style Exa retrieval pass for hard PEP cases only."""
+    queries = build_pep_hard_case_queries(entity_name, country)
+    raw_results = await asyncio.gather(
+        *[
+            _run_search(
+                query,
+                type="auto",
+                category="people" if index == 0 else "auto",
+                num_results=num_results,
+                start_published_date=start_date,
+                end_published_date=end_date,
+                **_content_options(query, "pep"),
+            )
+            for index, query in enumerate(queries[:3])
+        ],
+        return_exceptions=True,
+    )
+    deduped, errors = _merge_exa_result_sets(raw_results)
+    _raise_if_exa_unavailable(raw_results, deduped, "PEP hard-case")
+    return {
+        "query_variants_used": queries[:3],
+        "results": deduped,
+        "result_count": len(deduped),
+        "thin_footprint": len(deduped) < 2,
+        "errors": errors,
+    }
+
+
+async def search_adverse_hard_case(
+    entity_name: str,
+    country: str = "",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    num_results: int = 4,
+) -> dict[str, Any]:
+    """Run a minimal semantic-style Exa retrieval pass for hard adverse cases only."""
+    queries = build_adverse_hard_case_queries(entity_name, country)
+    raw_results = await asyncio.gather(
+        *[
+            _run_search(
+                query,
+                type="auto",
+                category="news" if index == 0 else "auto",
+                num_results=num_results,
+                start_published_date=start_date,
+                end_published_date=end_date,
+                **_content_options(query, "adverse"),
+            )
+            for index, query in enumerate(queries[:3])
+        ],
+        return_exceptions=True,
+    )
+
+    def _serialise_adverse_result(result: Any) -> dict[str, Any]:
+        url = result.url or ""
+        return {
+            "title": result.title,
+            "url": url,
+            "published_date": str(result.published_date) if result.published_date else None,
+            "highlights": result.highlights or [],
+            "text": getattr(result, "text", "") or "",
+            "summary": getattr(result, "summary", None),
+            "score": result.score,
+            "is_credible_source": _trusted_like_source(url),
+        }
+
+    deduped, errors = _merge_exa_result_sets(raw_results, _serialise_adverse_result)
+    _raise_if_exa_unavailable(raw_results, deduped, "adverse hard-case")
+    return {
+        "query_variants_used": queries[:3],
+        "results": deduped,
+        "result_count": len(deduped),
+        "thin_footprint": len(deduped) < 2,
         "errors": errors,
     }

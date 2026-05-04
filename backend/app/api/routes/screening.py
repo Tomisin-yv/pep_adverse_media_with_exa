@@ -28,6 +28,8 @@ async def screen_entity(request: Request, payload: ScreeningRequest):
             end_date=payload.end_date.isoformat() if payload.end_date else None,
             requested_by=requester,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

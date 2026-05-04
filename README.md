@@ -1,20 +1,15 @@
 # PEP and Adverse Media Screening
 
-Production-oriented screening system for open-web PEP and adverse media intelligence.
+Production-oriented open-web screening for PEP detection, PEP association, and adverse media.
 
-This project screens a person or entity against:
+The system is built as a hybrid pipeline:
 
-- politically exposed person (PEP) indicators
-- adverse media / negative news indicators
-- identity and relationship clues from open-web evidence
-
-It is built as a **hybrid system**:
-
-- Exa for retrieval
+- Exa for staged retrieval
 - Groq via LiteLLM for compact structured extraction
-- deterministic normalization for final classification and cleanup
+- deterministic normalization for final classification
+- confidence, diagnostics, and aggregate risk layering on top
 
-The goal is not just to find articles, but to return a usable screening contract with stronger guardrails against false positives and false negatives.
+The goal is not just to find links. It is to return a screening contract that is reviewable, conservative, and harder to break on ambiguous names.
 
 ## What the System Does
 
@@ -22,10 +17,11 @@ For each screening request, the system:
 
 1. retrieves PEP evidence from Exa
 2. retrieves adverse-media evidence from Exa
-3. optionally expands retrieval when the first pass is too thin
+3. reranks noisy identity results and optionally expands retrieval for thin or ambiguous cases
 4. runs compact LLM extraction for PEP and adverse media
 5. normalizes, reconciles, and validates the final output deterministically
-6. stores an audit record of the screening
+6. builds confidence, diagnostics, and aggregate risk
+7. stores an audit record of the screening
 
 The current design is intentionally not fully agentic. It relies on:
 
@@ -40,7 +36,7 @@ This keeps the system easier to reason about, cheaper to run, and safer to revie
 - Backend: FastAPI, SQLAlchemy, PostgreSQL, Redis, Celery
 - Frontend: React, TypeScript, Tailwind CSS, React Query
 - Search: Exa
-- LLM inference: Groq via LiteLLM, with provider switching through environment variables
+- LLM inference: Groq via LiteLLM
 
 ## Repository Structure
 
@@ -54,6 +50,9 @@ Key backend services:
 - [backend/app/services/llm_service.py](./backend/app/services/llm_service.py) - compact structured extraction prompts
 - [backend/app/services/llm_provider.py](./backend/app/services/llm_provider.py) - LiteLLM provider access and fallback handling
 - [backend/app/services/normalization_service.py](./backend/app/services/normalization_service.py) - deterministic cleanup, ranking, evidence validation, and final contract shaping
+- [backend/app/services/identity_rerank_service.py](./backend/app/services/identity_rerank_service.py) - identity-aware result filtering before model analysis
+- [backend/app/services/confidence_service.py](./backend/app/services/confidence_service.py) - confidence scoring and diagnostics
+- [backend/app/services/risk_engine.py](./backend/app/services/risk_engine.py) - aggregate risk scoring
 - [backend/app/services/audit_service.py](./backend/app/services/audit_service.py) - screening audit persistence
 
 ## Current Architecture Notes
@@ -64,6 +63,8 @@ The system uses staged Exa retrieval:
 
 - Wave 1: smaller high-signal query set
 - Wave 2: broader recall only when the first wave looks thin
+- Ambiguity fallback: small variant expansion when reranking strips noisy results down too far
+- Hard-case fallback: narrow extra query pack for severe remaining ambiguity
 
 This is true for both:
 
@@ -81,6 +82,7 @@ Instead:
 - PEP evidence is compacted before prompting
 - adverse-media evidence is compacted before prompting
 - one side is skipped entirely when retrieval returns nothing
+- the LLM is used for extraction, not final truth
 
 This keeps token usage and latency under better control.
 
@@ -94,8 +96,25 @@ The normalizer is the final decision-making layer for:
 - relationship cleanup
 - adverse-media filtering and rescoring
 - biography field cleanup
+- internal-field stripping before the final API response
 
 This layer is where most screening robustness lives.
+
+### Confidence and Risk
+
+Each screening also produces:
+
+- `confidence`
+  - identity confidence
+  - evidence strength
+  - source quality
+  - overall confidence
+- `diagnostics`
+  - thin-footprint and ambiguity hints
+  - rerank and fallback metadata
+  - audit log error visibility when audit persistence fails
+- `aggregate_risk`
+  - a top-level risk score, risk band, and explanation built from PEP, adverse, and confidence signals
 
 ## Output Shape
 
@@ -103,6 +122,9 @@ The main screening response contains:
 
 - `pep`
 - `adverse_media`
+- `confidence`
+- `diagnostics`
+- `aggregate_risk`
 
 Typical `pep` fields include:
 
@@ -166,6 +188,7 @@ Important rules currently baked into the implementation:
 - all model calls go through [backend/app/services/llm_provider.py](./backend/app/services/llm_provider.py)
 - `litellm==1.83.0` is pinned exactly
 - thin-footprint results are never auto-cleared
+- audit logging is best-effort and must not fail the request
 
 There is also an optional Exa structured-summary flag in config:
 
@@ -195,25 +218,9 @@ The system has already been tuned to reduce unnecessary request cost:
 - no extra variant retrieval when base queries already cover the same variant
 - no LLM analysis on a side that retrieved no evidence
 - compact evidence passed to the LLM
+- identity reranking before downstream analysis to reduce wasted prompt budget on noisy matches
 
-The current cost note lives here:
-
-- [doc/request_cost_and_token_usage.md](./doc/request_cost_and_token_usage.md)
-
-That note is the best place to look for:
-
-- Exa call counts
-- LLM call counts
-- token implications
-- current optimization opportunities
-
-## Documentation
-
-Useful project docs:
-
-- [doc/services_overview.md](./doc/services_overview.md)
-- [doc/exa_vs_tavily_for_screening.md](./doc/exa_vs_tavily_for_screening.md)
-- [doc/request_cost_and_token_usage.md](./doc/request_cost_and_token_usage.md)
+The detailed docs folders are intentionally ignored from git in the current setup, so the README should be treated as the stable project overview.
 
 ## Practical Caveats
 
@@ -228,6 +235,8 @@ Useful project docs:
 - local-government role handling
 - better resilience against same-surname and family-of-PEP confusion
 - tighter adverse-media filtering than a raw search pipeline
+- confidence and diagnostics for reviewer visibility
+- aggregate-risk output for top-level triage
 - audit-friendly final contracts
 
 ## Current Watchouts
@@ -235,6 +244,7 @@ Useful project docs:
 - adverse recall still depends heavily on what Exa surfaces for a given name at that moment
 - some local-government and biography-style pages can still require periodic normalization tightening
 - provider-side LLM errors can still affect latency, even when final classification remains recoverable
+- high-profile misspellings and low-footprint relatives can still be hard without stronger evidence
 
 ## Recommendation for Contributors
 

@@ -82,6 +82,12 @@ _NON_PEP_ROLES = {
     "youth leader", "chieftaincy", "traditional", "honorary",
     "brand ambassador", "content creator", "socialite",
 }
+
+_PRIVATE_SECTOR_ORG_MARKERS = {
+    "group", "plc", "limited", "ltd", "llc", "inc", "corp", "corporation",
+    "company", "bank", "holdings", "ventures", "capital", "foundation",
+    "university", "college", "school", "hotel", "resort", "club",
+}
  
 # Keywords that signal a formal governmental, judicial, military, or
 # legislative position. At least one must be present for a position to qualify
@@ -96,6 +102,8 @@ _GOVERNMENTAL_SIGNALS = {
     "chief of staff", "national security", "vice president",
     "deputy governor", "speaker", "house of representatives",
     "national assembly", "state assembly", "local government chairman",
+    "prime minister", "first lady", "federal reserve", "director-general",
+    "treasury secretary", "european commission",
 }
  
  
@@ -134,33 +142,41 @@ def _position_text(position: Any) -> str:
  
  
 def _is_governmental_position(position: Any) -> bool:
-    """Return ``True`` only if the position string describes a formal public office.
- 
-    Applies two sequential checks:
-        1. Reject the position if it contains any ``_NON_PEP_ROLES`` keyword
-           (e.g. "businessman", "philanthropist").
-        2. Accept the position only if it contains at least one
-           ``_GOVERNMENTAL_SIGNALS`` keyword (e.g. "minister", "senator").
- 
-    This two-gate approach ensures that private-sector roles with government-
-    adjacent language (e.g. "government relations entrepreneur") are rejected.
- 
-    Args:
-        position: Raw position payload (dict or string) from the LLM extractor.
- 
-    Returns:
-        ``True`` if the position qualifies as a formal PEP role.
-    """
+    """Return ``True`` only if the position string describes a formal public office."""
     lowered = _position_text(position).lower()
     if not lowered:
         return False
-    # Gate 1 — reject private-sector / honorary roles
     if any(role in lowered for role in _NON_PEP_ROLES):
         return False
-    # Gate 2 — require at least one governmental signal keyword
+    if _looks_like_private_sector_position(lowered):
+        return False
     return any(signal in lowered for signal in _GOVERNMENTAL_SIGNALS)
- 
- 
+
+
+def _looks_like_private_sector_position(lowered: str) -> bool:
+    """Return ``True`` when a title belongs to a private rather than public body."""
+    public_exceptions = (
+        "world trade organization",
+        "world bank",
+        "federal reserve",
+        "central bank",
+        "european commission",
+        "nigeria police",
+        "police force",
+        "ministry",
+        "government",
+        "parliament",
+        "national assembly",
+        "state assembly",
+        "public corporation",
+        "government-owned corporation",
+        "state-owned corporation",
+    )
+    if any(marker in lowered for marker in public_exceptions):
+        return False
+    return any(marker in lowered for marker in _PRIVATE_SECTOR_ORG_MARKERS)
+
+
 # ---------------------------------------------------------------------------
 # Relative validation helper
 # ---------------------------------------------------------------------------
@@ -231,6 +247,29 @@ def _compute_age(dob: str) -> tuple[str, str]:
         return str(age), "High"
     except ValueError:
         return "", "Low"
+
+
+def _relationship_from_query_perspective(relationship: str, gender: dict[str, Any] | Any) -> str:
+    """Convert a relative's relationship-to-query into query-to-relative wording."""
+    relation = str(relationship or "").strip().lower()
+    gender_value = ""
+    if isinstance(gender, dict):
+        gender_value = str(gender.get("value", "") or "").strip().lower()
+    inverse = {
+        "father": "son" if gender_value == "male" else "daughter" if gender_value == "female" else "child",
+        "mother": "son" if gender_value == "male" else "daughter" if gender_value == "female" else "child",
+        "son": "parent",
+        "daughter": "parent",
+        "brother": "sibling",
+        "sister": "sibling",
+        "husband": "spouse",
+        "wife": "spouse",
+        "spouse": "spouse",
+        "grandson": "grandparent",
+        "granddaughter": "grandparent",
+        "widow": "spouse",
+    }
+    return inverse.get(relation, relation or "relative")
  
  
 # ---------------------------------------------------------------------------
@@ -574,7 +613,8 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
         pep_level = "High Risk (Level 1)"
         basis = ""
         organisation = facts.get("personal_organisation", "")
- 
+        classifier_category = "direct"
+
     elif has_pep_relative:
         # FAMILY RCA: subject is an immediate family member of a Direct PEP.
         is_pep = False
@@ -582,11 +622,12 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
         pep_level = "High Risk (Level 2)"
         rel = relatives[0]
         basis = (
-            f"{rel.get('relationship', 'Relative')} of "
+            f"{_relationship_from_query_perspective(rel.get('relationship', ''), facts.get('gender'))} of "
             f"{rel.get('name', '')}, {rel.get('position', '')}"
         ).strip(", ")
         organisation = ""
- 
+        classifier_category = "family_rca"
+
     elif has_pep_associate:
         # ASSOCIATE RCA: subject is a known close associate of a PEP.
         is_pep = False
@@ -598,7 +639,8 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
             f"{assoc.get('position', '')}"
         ).strip(", ")
         organisation = ""
- 
+        classifier_category = "associate_rca"
+
     else:
         # NOT A PEP: no meaningful PEP nexus found.
         is_pep = False
@@ -606,6 +648,7 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
         pep_level = "Not Applicable"
         basis = ""
         organisation = ""
+        classifier_category = "not_pep"
  
     # Compute age from DOB if available; confidence is "High" for ISO-date DOBs.
     age_value, age_confidence = _compute_age(dob)
@@ -621,7 +664,7 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
     if has_pep_relative:
         for rel in relatives:
             reason.append(
-                f"{query} is the {rel.get('relationship', 'relative')} of "
+                f"{query} is the {_relationship_from_query_perspective(rel.get('relationship', ''), facts.get('gender'))} of "
                 f"{rel.get('name', '')}, {rel.get('position', '')}."
             )
     if has_pep_associate:
@@ -641,6 +684,7 @@ def _classify_pep(query: str, facts: dict[str, Any]) -> dict[str, Any]:
     return {
         # Sentinel consumed by normalize_pep_profile to skip re-classification.
         "_classified": True,
+        "_classifier_category": classifier_category,
  
         # Identity fields
         "name": facts.get("name", query),
@@ -796,6 +840,11 @@ Return exactly this JSON structure:
  
 Rules:
 1. Include only adverse or risk-relevant media items in `media`.
+1a. Do NOT include articles where the subject is acting in an official capacity against alleged wrongdoing by others
+    (for example ordering an investigation, directing a probe, cracking down on corruption, or responding to claims).
+1b. Do NOT include biography or profile pieces that merely mention the subject's anti-corruption work, reforms, or
+    historical background unless the subject is personally accused, investigated, charged, sanctioned, arrested,
+    convicted, dismissed for misconduct, or otherwise directly implicated.
 2. Prefer ISO country codes in `country` when confidently known, otherwise empty string.
 3. `weighted_score` should be 0 if there are no adverse items.
 4. `reason` should be one short sentence summarising the main adverse signal.
